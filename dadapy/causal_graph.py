@@ -41,6 +41,74 @@ def symbol_generator():
             yield f"{c}{i}"
 
 
+def _name_communities(community_dictionary, variable_names=None):
+    """Name the communities with the strings of symbol_generator, in the order of the dictionary, and print the names.
+
+    Args:
+        community_dictionary (dict): dictionary with pairs (comm_id, level) as keys and lists containing the indices
+            of the variables in each community as values (see the method 'find_communities').
+        variable_names (np.ndarray(str)): array of shape (D,) containing the names of the D variables, printed
+            instead of their indices. Default is None.
+
+    Returns:
+        community_to_name (dict): name of each community, with the tuple of the indices of its variables as key.
+        level_to_communities (dict): list of the communities (lists of variables) at each level, with the level as key.
+    """
+    community_to_name, level_to_communities = {}, {}
+    print("Conversion labels - communities:")
+    for ((_, level), community), name in zip(
+        community_dictionary.items(), symbol_generator()
+    ):
+        community_to_name[tuple(community)] = name
+        level_to_communities.setdefault(level, []).append(community)
+        variables = (
+            tuple(community)
+            if variable_names is None
+            else variable_names[list(community)]
+        )
+        print(
+            f"Community {name} ({len(community)} variables, level {level}): {variables}"
+        )
+    return community_to_name, level_to_communities
+
+
+def _draw_community_graph(G, savefig_name, **kwargs):
+    """Draw a community causal graph with the nodes on a circle, and save the figure if savefig_name is not None.
+
+    Args:
+        G (networkx.DiGraph): community causal graph.
+        savefig_name (str): path at which the figure is saved, in the format given by the file extension.
+        **kwargs: arguments of networkx.draw_circular, which replace the default 'node_color', 'node_size',
+            'width', 'arrowstyle' and 'arrowsize'.
+    """
+    options = {
+        "node_color": "gray",
+        "node_size": 3000,
+        "width": 3,
+        "arrowstyle": "-|>",
+        "arrowsize": 12,
+        **kwargs,
+    }
+    nx.draw_circular(G, arrows=True, with_labels=True, **options)
+    if savefig_name is not None:
+        plt.savefig(savefig_name, dpi=300, bbox_inches="tight")
+    plt.show()
+
+
+def _warn_if_negative(weights):
+    """Warn that only the absolute values of the weights are used, if some weights are negative.
+
+    Args:
+        weights (iterable): arrays of weights.
+    """
+    if any((np.asarray(w) < 0).any() for w in weights):
+        warnings.warn(
+            "Some weights are negative: since the DII is invariant under a sign change of each weight, only "
+            + "their absolute values are considered.",
+            stacklevel=3,
+        )
+
+
 class CausalGraph:
     """Constructs a community causal graph where variables are grouped into single nodes.
 
@@ -239,6 +307,40 @@ class CausalGraph:
         )  # convert to shape (num_samples, n_variables, n_shifts)
         return samples.reshape((samples.shape[0], -1))
 
+    def _column_periods(self, variables, n_shifts=1):
+        """Return the periods of the columns extracted by the method '_extract_samples'.
+
+        Args:
+            variables (list(int), np.ndarray(int)): indices of the extracted variables.
+            n_shifts (int): number of time shifts of each variable. Default is 1.
+
+        Returns:
+            periods (np.ndarray(float)): array of shape (n_variables * n_shifts,), with the columns ordered as in
+                '_extract_samples'; None if the attribute 'periods' is None.
+        """
+        if self.periods is None:
+            return None
+        return np.repeat(self.periods[variables], n_shifts)
+
+    def _train_dii(self, bar_label, compute_imb_final, **dii_kwargs):
+        """Optimize the DII with the DiffImbalance class, with the seed of the CausalGraph object.
+
+        Args:
+            bar_label (str): label on the tqdm training bar.
+            compute_imb_final (bool): whether to compute the final DII over the full data set.
+            **dii_kwargs: arguments of the DiffImbalance class (data_A, data_B, periods_A, ...).
+
+        Returns:
+            weights_training (np.ndarray(float)): array of shape (num_epochs+1, n_params), weights during training.
+            imbs_training (np.ndarray(float)): array of shape (num_epochs+1,), DII during training.
+            weights_final (np.ndarray(float)): array of shape (n_params,), final weights.
+            imb_final (float): final DII over the full data set, None if compute_imb_final is False.
+        """
+        dii = DiffImbalance(seed=self.seed, **dii_kwargs)
+        weights_training, imbs_training = dii.train(bar_label=bar_label)
+        imb_final = dii.return_final_dii() if compute_imb_final else None
+        return weights_training, imbs_training, np.asarray(dii.params_final), imb_final
+
     def optimize_present_to_future(  # noqa: C901
         self,
         time_lags,
@@ -396,57 +498,49 @@ class CausalGraph:
         if compute_imb_final:
             imbs_final = np.zeros((len(target_variables), len(time_lags)))
 
+        # arguments of the DiffImbalance class shared by all the optimizations
+        dii_kwargs = dict(
+            data_A=coords_present,
+            periods_A=self._column_periods(
+                np.arange(self.num_variables), embedding_dim_present
+            ),
+            num_epochs=num_epochs,
+            batches_per_epoch=batches_per_epoch,
+            track_full_loss=track_full_loss,
+            l1_strength=l1_strength,
+            point_adapt_lambda=point_adapt_lambda,
+            k=k,
+            lambda_factor=lambda_factor,
+            params_init=params_init,
+            params_groups=params_groups,
+            optimizer_name=optimizer_name,
+            learning_rate=learning_rate,
+            learning_rate_decay=learning_rate_decay,
+            learning_rate_final=learning_rate_final,
+            discard_close_ind=discard_close_samples,
+            num_epochs_average=num_epochs_average,
+        )
+
         # loop over target variables and time lags
         for i_var, target_var in enumerate(target_variables):
             for j_tau, tau in enumerate(time_lags):
-                # future space: target variable at times t=tau, tau-1, ... (time-delay embeddings)
-                coords_future = self._extract_samples(
-                    t0s,
-                    tau - embedding_time * np.arange(embedding_dim_future),
-                    [target_var],
-                )
-
-                dii = DiffImbalance(
-                    data_A=coords_present,
-                    data_B=coords_future,
-                    periods_A=(  # columns ordered by variable, then time shift
-                        None
-                        if self.periods is None
-                        else np.repeat(self.periods, embedding_dim_present)
+                w_train, imbs_training[i_var, j_tau], w_final, imb = self._train_dii(
+                    bar_label=f"target_var={target_var}, tau={tau}",
+                    compute_imb_final=compute_imb_final,
+                    # future space: target variable at times t=tau, tau-1, ... (time-delay embeddings)
+                    data_B=self._extract_samples(
+                        t0s,
+                        tau - embedding_time * np.arange(embedding_dim_future),
+                        [target_var],
                     ),
-                    periods_B=(
-                        None if self.periods is None else self.periods[target_var]
-                    ),
-                    seed=self.seed,
-                    num_epochs=num_epochs,
-                    batches_per_epoch=batches_per_epoch,
-                    track_full_loss=track_full_loss,
-                    l1_strength=l1_strength,
-                    point_adapt_lambda=point_adapt_lambda,
-                    k=k,
-                    lambda_factor=lambda_factor,
-                    params_init=params_init,
-                    params_groups=params_groups,
-                    optimizer_name=optimizer_name,
-                    learning_rate=learning_rate,
-                    learning_rate_decay=learning_rate_decay,
-                    learning_rate_final=learning_rate_final,
-                    discard_close_ind=discard_close_samples,
-                    num_epochs_average=num_epochs_average,
+                    periods_B=self._column_periods([target_var], embedding_dim_future),
+                    **dii_kwargs,
                 )
-                weights_temp, imbs_training[i_var, j_tau] = dii.train(
-                    bar_label=f"target_var={target_var}, tau={tau}"
-                )
-                # compute final DII
+                weights_final[i_var, j_tau] = w_final.reshape(weights_shape)
                 if compute_imb_final:
-                    imbs_final[i_var, j_tau] = dii.return_final_dii()
-
-                # save weights
-                weights_final[i_var, j_tau] = np.asarray(dii.params_final).reshape(
-                    weights_shape
-                )
+                    imbs_final[i_var, j_tau] = imb
                 if save_weights is True:
-                    weights_training[i_var, j_tau] = weights_temp.reshape(
+                    weights_training[i_var, j_tau] = w_train.reshape(
                         (num_epochs + 1,) + weights_shape
                     )
 
@@ -513,7 +607,7 @@ class CausalGraph:
             "To call this method, provide the weights obtained with the method optimize_present_to_future, "
             + "with the option target_variables='all'"
         )
-        assert len(weights.shape) == 3 or len(weights.shape) == 4, (
+        assert weights.ndim in (3, 4), (
             "The array of weight must have shape (D,n_time_lags,D), or (D,n_time_lags,D,embedding_dim_present). "
             + "If you are testing a single time lag, reshape this input as weights[:,np.newaxis,:]."
         )
@@ -521,25 +615,11 @@ class CausalGraph:
             "The array of weight must have shape (D,n_time_lags,D), or (D,n_time_lags,D,embedding_dim_present), "
             + "where D is the number of variables."
         )
-        if (weights < 0).any():
-            warnings.warn(
-                "Some weights are negative: since the DII is invariant under a sign change of each weight, only "
-                + "their absolute values are considered.",
-                stacklevel=2,
-            )
-            weights = np.abs(weights)
-        if len(weights.shape) == 3:
-            weights_max = np.max(weights, axis=1)  # maximum over all tested time lags
-        elif len(weights.shape) == 4:
-            weights_max = np.max(
-                weights, axis=(1, 3)
-            )  # maximum over all tested time lags and embedding components
-
-        D = weights.shape[0]
-        adj_matrix = np.zeros((D, D))
-        adj_matrix[weights_max.T > threshold] = 1  # apply threshold
-        self.adj_matrix = adj_matrix
-        return adj_matrix
+        _warn_if_negative([weights])
+        # maximum over all tested time lags (and embedding components)
+        weights_max = np.abs(weights).max(axis=(1, 3) if weights.ndim == 4 else 1)
+        self.adj_matrix = np.where(weights_max.T > threshold, 1.0, 0.0)
+        return self.adj_matrix
 
     def _ancestors(self, adj_matrix):
         """Find ancestors of each node in the directed graph described by the input adjacency matrix.
@@ -672,21 +752,21 @@ class CausalGraph:
         if type == "all-variable":
             G_ = nx.from_numpy_array(adj_matrix, create_using=nx.DiGraph)
 
-            features = {}
-            metafeatures = {}
+            variable_to_community_id = {}
+            variable_to_level = {}
 
             for element in community_dictionary.items():
                 for variable in element[1]:
-                    features.update({variable: element[0][0]})
-                    metafeatures.update({variable: element[0][1]})
+                    variable_to_community_id.update({variable: element[0][0]})
+                    variable_to_level.update({variable: element[0][1]})
 
             communities = [
-                set([el for el, pos in features.items() if pos == k])
-                for k in set(features.values())
+                {v for v, comm_id in variable_to_community_id.items() if comm_id == k}
+                for k in set(variable_to_community_id.values())
             ]
-            metacommunities = [
-                set([el for el, pos in metafeatures.items() if pos == k])
-                for k in set(metafeatures.values())
+            variables_at_level = [
+                {v for v, level in variable_to_level.items() if level == k}
+                for k in set(variable_to_level.values())
             ]
 
             assert (
@@ -698,14 +778,10 @@ class CausalGraph:
                 G.add_node(str(list(comm)))
             for i in range(len(communities)):
                 present = list(communities[i])
-                time = metafeatures[present[0]]
-                if time < len(metacommunities) - 1:
-                    for step in range(1, len(metacommunities) - time):
-                        future = list(
-                            metacommunities[
-                                metafeatures[list(communities[i])[0]] + step
-                            ]
-                        )
+                level = variable_to_level[present[0]]
+                if level < len(variables_at_level) - 1:
+                    for step in range(1, len(variables_at_level) - level):
+                        future = list(variables_at_level[level + step])
                         connections = np.where(adj_matrix[np.ix_(present, future)] != 0)
                         for j in range(len(connections[0])):
                             looking = future[connections[1][j]]
@@ -742,13 +818,13 @@ class CausalGraph:
 
             # Compute positions for the node clusters as if they were themselves nodes in a
             # supergraph using a larger scale factor
-            superpos = nx.spring_layout(G, k=options["k1"], seed=429)
+            community_to_center = nx.spring_layout(G, k=options["k1"], seed=429)
 
             # Use the "supernode" positions as the center of each node cluster
-            centers = list(superpos.values())
-            pos = {}
+            centers = list(community_to_center.values())
+            variable_to_position = {}
             for center, comm in zip(centers, communities):
-                pos.update(
+                variable_to_position.update(
                     nx.spring_layout(
                         nx.subgraph(G_, comm),
                         scale=options["scale"],
@@ -760,8 +836,8 @@ class CausalGraph:
 
             nx.draw(
                 G_,
-                pos=pos,
-                node_color=[metafeatures[i] for i in range(len(adj_matrix))],
+                pos=variable_to_position,
+                node_color=[variable_to_level[i] for i in range(len(adj_matrix))],
                 cmap=options["cmap"],
                 with_labels=True,
                 width=options["width"],
@@ -773,84 +849,28 @@ class CausalGraph:
             return G
 
         elif type == "community":
-            # construct graph
-            G = nx.DiGraph()
-            keys = list(community_dictionary.keys())
-            values = list(community_dictionary.values())
-            alphabet_string = list(
-                itertools.islice(symbol_generator(), adj_matrix.shape[0])
+            community_to_name, level_to_communities = _name_communities(
+                community_dictionary, variable_names
             )
-            community_names = {
-                tuple(community): alphabet_string[i]
-                for i, community in enumerate(values)
-            }
-
-            # convert communities into names and add them to graph as nodes
-            print("Conversion labels - communities:")
-            for community, key in zip(community_names, keys):
-                community_name = community_names[tuple(community)]
-                G.add_node(str(community_name))
-                if variable_names is None:
-                    print(
-                        f"Community {community_name} ({len(community)} variables, level {key[1]}): {community}"
-                    )
-                else:
-                    print(
-                        f"Community {community_name} ({len(community)} variables, "
-                        f"level {key[1]}): {variable_names[list(community)]}"
-                    )
-
-            # dictionary with keys: (order_idx) and values: list of communities at that order (list of list)
-            communities_orders = {key[1]: [] for key in keys}
-            for community_idx, order_idx in keys:
-                communities_orders[order_idx].append(
-                    community_dictionary[community_idx, order_idx]
-                )
-
-            # draw edges
-            for order_idx, communities in communities_orders.items():
-                if order_idx == 0:
-                    continue
-                # for each putative effect community at order >=1...
+            # one node per community, and an edge from each community to each community at a higher level, if at
+            # least a link is found between their variables
+            G = nx.DiGraph()
+            G.add_nodes_from(community_to_name.values())
+            for level, communities in level_to_communities.items():
                 for community_effect in communities:
-                    community_name_effect = community_names[tuple(community_effect)]
-                    # ...loop over all putative causal communities at previous orders
-                    for previous_order in range(0, order_idx):
-                        for community_cause in communities_orders[previous_order]:
-                            community_name_cause = community_names[
-                                tuple(community_cause)
-                            ]
-                            # ...and draw an edge if at least a link is found
+                    for previous_level in range(level):
+                        for community_cause in level_to_communities[previous_level]:
                             if adj_matrix[
                                 np.ix_(community_cause, community_effect)
                             ].any():
-                                G.add_edges_from(
-                                    [
-                                        (
-                                            str(community_name_cause),
-                                            str(community_name_effect),
-                                        )
-                                    ]
+                                G.add_edge(
+                                    community_to_name[tuple(community_cause)],
+                                    community_to_name[tuple(community_effect)],
                                 )
 
             # delete edges in presence of indirect paths
             G = nx.transitive_reduction(G)
-
-            # show graph
-            options = {
-                "node_color": "gray",
-                "node_size": 3000,
-                "width": 3,
-                "arrowstyle": "-|>",
-                "arrowsize": 12,
-            }
-            options.update(kwargs)
-            nx.draw_circular(G, arrows=True, with_labels=True, **options)
-            if savefig_name is not None:
-                plt.savefig(savefig_name, dpi=300, bbox_inches="tight")
-            plt.show()
-
-            # return networkx object
+            _draw_community_graph(G, savefig_name, **kwargs)
             return G
 
     def find_direct_links_communities(  # noqa: C901
@@ -886,9 +906,6 @@ class CausalGraph:
         by the same weight. The number of previous time steps E included in the optimization is given
         by the argument 'embedding_dim_present'.
 
-        Argument 'num_samples' is read only when data are provided to the CausalGraph object through the argument
-        'time_series'; with 'time_series_ensemble', the samples are the N_trajs trajectories.
-
         Args:
             adj_matrix (np.ndarray(float)): binary matrix of shape (D,D) defining the links of a directed
                 graph with D nodes.
@@ -896,59 +913,15 @@ class CausalGraph:
                 type="community".
             community_dictionary (dict): dictionary with pairs (comm_id, level) as keys, and lists containing
                 the indices of the variables in each community as values.
-            time_lags (list(int), np.ndarray(int)): tested time lags between 'present' and 'future'.
-            num_samples (int): number of samples harvested from the full time series at uniformly spaced times,
-                interpreted as independent initial conditions of the same dynamical process. Default is None, for
-                which all the available times are used (with a warning). Ignored if the data are provided through
-                'time_series_ensemble'.
-            embedding_dim_present (int): dimension of the time-delay embedding vectors built in the present
-                space (t=0, t=-1, ...). Default is 1, which means the time-delay embeddings are not employed.
-            embedding_dim_future (int): dimension of the time-delay embedding vectors built in the space of
-                the target variable (t=tau, t=tau-1, ...). Default is 1.
-            embedding_time (int): lag between consecutive samples in the time-delay embedding vectors of each
-                variable.  Default is 1.
-            num_epochs (int): number of training epochs. Default is 200.
-            batches_per_epoch (int): number of minibatches. Each weight update is carried out by computing the DII
-                gradient over n_points // batches_per_epoch points, where n_points is num_samples (or N_trajs, for
-                'time_series_ensemble'). If n_points is not a multiple of batches_per_epoch, the last
-                (n_points % batches_per_epoch) points are discarded, with a warning. Default is 1, which means that
-                the gradient is computed over all the available points (batch GD).
-            track_full_loss (bool): whether to compute the training DII on the full data set at each training epoch,
-                if minibatches are used (batches_per_epoch > 1). This can be computationally demanding for large
-                data sets, but helps monitoring the convergence of the DII, as its calculation on small minibatches
-                may be affected by large fluctuations. Default is False.
-            l1_strength (float): strength of the L1 regularization (LASSO) term, currently supported only with
-                optimizer_name='sgd' (if 'adam' is set, the optimizer is changed to 'sgd' with a warning).
-                Default is 0.
-            point_adapt_lambda (bool): whether to use a global smoothing parameter lambda for the c_ij coefficients
-                in the DII (if False), or a different parameter for each point (if True). Default is True.
-            k (int): distance rank of neighbors used to set lambda. Ranks are defined starting from 1. If
-                batches_per_epoch > 1, neighbors are recomputed within each mini-batch. Default is 1.
-            lambda_factor (float): factor defining the scale of lambda. Default is 0.1.
-            optimizer_name (str): name of the optimizer, calling the Optax library. Possible choices are 'adam'
-                (default) and 'sgd'. If l1_strength is not 0, only 'sgd' is supported. See
-                https://optax.readthedocs.io/en/latest/api/optimizers.html for additional details.
-            learning_rate (float): value of the learning rate. Default is 1e-2.
-            learning_rate_decay (str): schedule to damp the learning rate to zero (or to learning_rate_final, if not
-                None) starting from the value provided with the attribute learning_rate. The available schedules are:
-                cosine decay ("cos"), or constant learning rate (None). Default is None (constant learning rate).
-            learning_rate_final (float): final value of the learning rate when the "cos" decay schedule is applied.
-                Default is None, for which the learning rate is damped to zero. If learning_rate_decay=None, this
-                argument is ignored.
-            compute_imb_final (bool): whether to compute the final DII over the full data set (see the method
-                'return_final_dii' of the DiffImbalance class). Default is False.
-            discard_close_ind (int): defines the "close" samples, which are known to be significantly correlated.
-                With 'time_series', it is a number of time steps of the time series (a common choice is its
-                autocorrelation time): the pairs of samples taken at times t_i and t_j with
-                |t_i - t_j| <= discard_close_ind are discarded both during the training and when computing the
-                final DII (see the argument 'discard_close_ind' of the DiffImbalance class). With
-                'time_series_ensemble', the pairs of trajectories (i, j) along axis=0 with |i - j| <= discard_close_ind
-                are discarded, and the value is usually 0 for independent trajectories. Default is 0, for which no
-                pairs are discarded.
-            num_epochs_average (int): number of final training epochs over which the (signed) weights are averaged
-                to define the final weights, so that the weights oscillating around zero at convergence are
-                suppressed (see the argument 'num_epochs_average' of the DiffImbalance class). Meaningful with a
-                constant learning rate (learning_rate_decay=None). Default is 1 (weights at the end of the training).
+            embedding_dim_present (int): number E of times t=tau-1, tau-1-embedding_time, ... at which the effect
+                and the mediator communities are included in the input space. Default is 1.
+            time_lags, num_samples, embedding_dim_future, embedding_time, discard_close_ind: see the method
+                'optimize_present_to_future'.
+            num_epochs, batches_per_epoch, track_full_loss, num_epochs_average, compute_imb_final: see the method
+                'optimize_present_to_future'.
+            k, lambda_factor, point_adapt_lambda, l1_strength: see the method 'optimize_present_to_future'.
+            optimizer_name, learning_rate, learning_rate_decay, learning_rate_final: see the method
+                'optimize_present_to_future'.
 
         Returns:
             weights_final (dict): dictionary containing the final optimization weights for each pair
@@ -984,32 +957,12 @@ class CausalGraph:
             mediators = sorted(set.union(*intermediates_per_path))
             return mediators
 
-        keys = list(community_dictionary.keys())
-        values = list(community_dictionary.values())
-        alphabet_string = list(
-            itertools.islice(symbol_generator(), adj_matrix.shape[0])
+        community_to_name, level_to_communities = _name_communities(
+            community_dictionary
         )
-        community_names = {
-            tuple(community): alphabet_string[i] for i, community in enumerate(values)
+        name_to_community = {
+            name: community for community, name in community_to_name.items()
         }
-        from_names_to_communities = {
-            community_names[key]: key for key in community_names.keys()
-        }
-
-        # dictionary with keys: (order_idx) and values: list of communities at that order (list of list)
-        communities_orders = {key[1]: [] for key in keys}
-        for community_idx, order_idx in keys:
-            communities_orders[order_idx].append(
-                community_dictionary[community_idx, order_idx]
-            )
-
-        # print names of communities
-        print("Conversion labels - communities:")
-        for community, key in zip(community_names, keys):
-            community_name = community_names[tuple(community)]
-            print(
-                f"- Community {community_name} ({len(community)} variables, level {key[1]}): {community}"
-            )
 
         t0s, discard_close_samples = self._select_times(
             num_samples,
@@ -1019,6 +972,23 @@ class CausalGraph:
             embedding_time,
             discard_close_ind,
         )
+        # arguments of the DiffImbalance class shared by all the optimizations
+        dii_kwargs = dict(
+            num_epochs=num_epochs,
+            batches_per_epoch=batches_per_epoch,
+            track_full_loss=track_full_loss,
+            l1_strength=l1_strength,
+            point_adapt_lambda=point_adapt_lambda,
+            k=k,
+            lambda_factor=lambda_factor,
+            params_init=None,
+            optimizer_name=optimizer_name,
+            learning_rate=learning_rate,
+            learning_rate_decay=learning_rate_decay,
+            learning_rate_final=learning_rate_final,
+            discard_close_ind=discard_close_samples,
+            num_epochs_average=num_epochs_average,
+        )
 
         # initialize output variables
         imbs_training = {}
@@ -1027,44 +997,41 @@ class CausalGraph:
         communities_and_lags = {}
 
         # identify all pairs of indirectly linked communities, and mediator communities #############
-        for order_idx, communities in communities_orders.items():
-            if order_idx < 2:
+        for level, communities in level_to_communities.items():
+            if level < 2:
                 continue
-            # for each putative effect community at order >=2...
+            # for each putative effect community at level >=2...
             for community_effect in communities:
-                community_name_effect = community_names[tuple(community_effect)]
+                name_effect = community_to_name[tuple(community_effect)]
 
                 # ...find all its ancestor communities...
-                effect_ancestors_names = set(
-                    nx.ancestors(community_graph, community_name_effect)
-                )
+                effect_ancestors_names = set(nx.ancestors(community_graph, name_effect))
 
                 # ...and take each ancestor (not a parent!) community as putative cause...
-                for community_name_cause in list(
+                for name_cause in list(
                     effect_ancestors_names.difference(
-                        list(community_graph.predecessors(community_name_effect))
+                        list(community_graph.predecessors(name_effect))
                     )
                 ):
-                    community_cause = list(
-                        from_names_to_communities[community_name_cause]
-                    )
+                    pair = (name_cause, name_effect)
+                    community_cause = list(name_to_community[name_cause])
 
                     # skip the test if there are no links in the adjacency matrix
                     if (
                         adj_matrix is not None
-                        and (
-                            adj_matrix[community_cause, :][:, community_effect] == 0
-                        ).all()
+                        and not adj_matrix[
+                            np.ix_(community_cause, community_effect)
+                        ].any()
                     ):
                         print(
-                            f"Communities {community_name_cause}->{community_name_effect}: "
+                            f"Communities {name_cause}->{name_effect}: "
                             "not linked according to adjacency matrix, test skipped."
                         )
                         continue
 
                     # find mediating communities between cause and effect
                     mediator_names = find_mediators(
-                        community_graph, community_name_cause, community_name_effect
+                        community_graph, name_cause, name_effect
                     )
 
                     # groups of variables sharing the same weight in space A, in the order of the output weights:
@@ -1073,25 +1040,23 @@ class CausalGraph:
                     # Each group is a pair (community name, lag), with t=tau-lag (lag=None for t=0).
                     lags_cond = 1 + embedding_time * np.arange(embedding_dim_present)
                     groups_A = (
-                        [(community_name_cause, None)]
-                        + [(community_name_effect, lag) for lag in lags_cond]
+                        [(name_cause, None)]
+                        + [(name_effect, lag) for lag in lags_cond]
                         + [(name, lag) for lag in lags_cond for name in mediator_names]
                     )
                     variables_A = [
-                        list(from_names_to_communities[name]) for name, _ in groups_A
+                        list(name_to_community[name]) for name, _ in groups_A
                     ]
                     params_groups = [len(variables) for variables in variables_A]
+                    periods_A = self._column_periods(np.concatenate(variables_A))
+                    periods_B = self._column_periods(
+                        community_effect, embedding_dim_future
+                    )
 
                     # initialize output variables
-                    imbs_training[community_name_cause, community_name_effect] = (
-                        np.zeros((len(time_lags), num_epochs + 1))
-                    )
-                    weights_final[community_name_cause, community_name_effect] = (
-                        np.zeros((len(time_lags), len(groups_A)))
-                    )
-                    communities_and_lags[
-                        community_name_cause, community_name_effect
-                    ] = [
+                    imbs_training[pair] = np.zeros((len(time_lags), num_epochs + 1))
+                    weights_final[pair] = np.zeros((len(time_lags), len(groups_A)))
+                    communities_and_lags[pair] = [
                         np.array([name for name, _ in groups_A]),
                         np.array(
                             [
@@ -1101,9 +1066,7 @@ class CausalGraph:
                         ),
                     ]
                     if compute_imb_final:
-                        imbs_final[community_name_cause, community_name_effect] = (
-                            np.zeros(len(time_lags))
-                        )
+                        imbs_final[pair] = np.zeros(len(time_lags))
 
                     # LOOP OVER TAU #############
                     for j_tau, tau in enumerate(time_lags):
@@ -1119,64 +1082,24 @@ class CausalGraph:
                             ],
                             axis=1,
                         )
-                        # space B: effect at t=tau, tau-embedding_time, ... (time-delay embeddings)
-                        coords_future = self._extract_samples(
-                            t0s,
-                            tau - embedding_time * np.arange(embedding_dim_future),
-                            community_effect,
-                        )
-
-                        dii = DiffImbalance(
+                        _, imbs_training[pair][j_tau], w_final, imb = self._train_dii(
+                            bar_label=f"Communities {name_cause}->{name_effect}, tau={tau}",
+                            compute_imb_final=compute_imb_final,
                             data_A=coords_A,
-                            data_B=coords_future,
-                            periods_A=(
-                                None
-                                if self.periods is None
-                                else self.periods[np.concatenate(variables_A)]
+                            # space B: effect at t=tau, tau-embedding_time, ... (time-delay embeddings)
+                            data_B=self._extract_samples(
+                                t0s,
+                                tau - embedding_time * np.arange(embedding_dim_future),
+                                community_effect,
                             ),
-                            periods_B=(
-                                None
-                                if self.periods is None
-                                else np.repeat(
-                                    self.periods[community_effect],
-                                    embedding_dim_future,
-                                )
-                            ),
-                            seed=self.seed,
-                            num_epochs=num_epochs,
-                            batches_per_epoch=batches_per_epoch,
-                            track_full_loss=track_full_loss,
-                            l1_strength=l1_strength,
-                            point_adapt_lambda=point_adapt_lambda,
-                            k=k,
-                            lambda_factor=lambda_factor,
-                            params_init=None,
+                            periods_A=periods_A,
+                            periods_B=periods_B,
                             params_groups=params_groups,
-                            optimizer_name=optimizer_name,
-                            learning_rate=learning_rate,
-                            learning_rate_decay=learning_rate_decay,
-                            learning_rate_final=learning_rate_final,
-                            discard_close_ind=discard_close_samples,
-                            num_epochs_average=num_epochs_average,
+                            **dii_kwargs,
                         )
-                        (
-                            weights_temp,
-                            imbs_training[community_name_cause, community_name_effect][
-                                j_tau
-                            ],
-                        ) = dii.train(
-                            bar_label=f"Communities {community_name_cause}->{community_name_effect}, tau={tau}"
-                        )
-                        # compute final DII
+                        weights_final[pair][j_tau] = w_final
                         if compute_imb_final:
-                            imbs_final[community_name_cause, community_name_effect][
-                                j_tau
-                            ] = dii.return_final_dii()
-
-                        # save weights
-                        weights_final[community_name_cause, community_name_effect][
-                            j_tau
-                        ] = np.asarray(dii.params_final)
+                            imbs_final[pair][j_tau] = imb
 
         self.weights_final_refine = weights_final
         self.communities_and_lags_refine = communities_and_lags
@@ -1241,75 +1164,16 @@ class CausalGraph:
             community_dictionary is not None
         ), "Provide as intput the community dictionary computed with the method find_communities"
 
-        # construct graph
         G = community_graph.copy()
+        _name_communities(community_dictionary, variable_names)  # print the names
+        _warn_if_negative(weights_refine.values())
 
-        # read community dictionary and extract conversion
-        keys = list(community_dictionary.keys())
-        values = list(community_dictionary.values())
-        alphabet_string = list(itertools.islice(symbol_generator(), len(keys)))
-        community_names = {
-            tuple(community): alphabet_string[i] for i, community in enumerate(values)
-        }
+        # connect each tested pair of communities if at least one weight of the cause community exceeds the
+        # threshold, at any time lag
+        for (name_cause, name_effect), weights in weights_refine.items():
+            mask_cause = communities_and_lags[name_cause, name_effect][0] == name_cause
+            if (np.max(np.abs(weights), axis=0)[mask_cause] > threshold).any():
+                G.add_edge(str(name_cause), str(name_effect))
 
-        # print conversion labels - communities
-        print("Conversion labels - communities:")
-        for community, key in zip(community_names, keys):
-            community_name = community_names[tuple(community)]
-            if variable_names is None:
-                print(
-                    f"Community {community_name} ({len(community)} variables, level {key[1]}): {community}"
-                )
-            else:
-                print(
-                    f"Community {community_name} ({len(community)} variables, "
-                    f"level {key[1]}): {variable_names[list(community)]}"
-                )
-
-        # extract pairs of communities tested for direct vs indirect links
-        pairs_cause_effect = list(weights_refine.keys())
-
-        if any((np.asarray(w) < 0).any() for w in weights_refine.values()):
-            warnings.warn(
-                "Some weights are negative: since the DII is invariant under a sign change of each weight, only "
-                + "their absolute values are considered.",
-                stacklevel=2,
-            )
-
-        # loop over such pairs and connect them when at least one weight of causal community > threshold
-        for community_name_cause, community_name_effect in pairs_cause_effect:
-            mask_variables_cause = (
-                communities_and_lags[community_name_cause, community_name_effect][0]
-                == community_name_cause
-            )
-
-            max_weights_refine = np.max(
-                np.abs(weights_refine[community_name_cause, community_name_effect]),
-                axis=0,  # axis of lag tau
-            )[mask_variables_cause]
-            if (max_weights_refine > threshold).any():
-                G.add_edges_from(
-                    [
-                        (
-                            str(community_name_cause),
-                            str(community_name_effect),
-                        )
-                    ]
-                )
-
-        # show graph
-        options = {
-            "node_color": "gray",
-            "node_size": 3000,
-            "width": 3,
-            "arrowstyle": "-|>",
-            "arrowsize": 12,
-        }
-        options.update(kwargs)
-        nx.draw_circular(G, arrows=True, with_labels=True, **options)
-        if savefig_name is not None:
-            plt.savefig(savefig_name, dpi=300, bbox_inches="tight")
-        plt.show()
-
-        # return networkx object
+        _draw_community_graph(G, savefig_name, **kwargs)
         return G
