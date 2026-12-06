@@ -41,7 +41,7 @@ def symbol_generator():
             yield f"{c}{i}"
 
 
-def _name_communities(community_dictionary, variable_names=None):
+def _name_communities(community_dictionary, variable_names=None, verbose=True):
     """Name the communities with the strings of symbol_generator, in the order of the dictionary, and print the names.
 
     Args:
@@ -49,50 +49,30 @@ def _name_communities(community_dictionary, variable_names=None):
             of the variables in each community as values (see the method 'find_communities').
         variable_names (np.ndarray(str)): array of shape (D,) containing the names of the D variables, printed
             instead of their indices. Default is None.
+        verbose (bool): whether to print the names of the communities. Default is True.
 
     Returns:
         community_to_name (dict): name of each community, with the tuple of the indices of its variables as key.
         level_to_communities (dict): list of the communities (lists of variables) at each level, with the level as key.
     """
     community_to_name, level_to_communities = {}, {}
-    print("Conversion labels - communities:")
+    if verbose:
+        print("Conversion labels - communities:")
     for ((_, level), community), name in zip(
         community_dictionary.items(), symbol_generator()
     ):
         community_to_name[tuple(community)] = name
         level_to_communities.setdefault(level, []).append(community)
-        variables = (
-            tuple(community)
-            if variable_names is None
-            else variable_names[list(community)]
-        )
-        print(
-            f"Community {name} ({len(community)} variables, level {level}): {variables}"
-        )
+        if verbose:
+            variables = (
+                tuple(community)
+                if variable_names is None
+                else variable_names[list(community)]
+            )
+            print(
+                f"Community {name} ({len(community)} variables, level {level}): {variables}"
+            )
     return community_to_name, level_to_communities
-
-
-def _draw_community_graph(G, savefig_name, **kwargs):
-    """Draw a community causal graph with the nodes on a circle, and save the figure if savefig_name is not None.
-
-    Args:
-        G (networkx.DiGraph): community causal graph.
-        savefig_name (str): path at which the figure is saved, in the format given by the file extension.
-        **kwargs: arguments of networkx.draw_circular, which replace the default 'node_color', 'node_size',
-            'width', 'arrowstyle' and 'arrowsize'.
-    """
-    options = {
-        "node_color": "gray",
-        "node_size": 3000,
-        "width": 3,
-        "arrowstyle": "-|>",
-        "arrowsize": 12,
-        **kwargs,
-    }
-    nx.draw_circular(G, arrows=True, with_labels=True, **options)
-    if savefig_name is not None:
-        plt.savefig(savefig_name, dpi=300, bbox_inches="tight")
-    plt.show()
 
 
 def _warn_if_negative(weights):
@@ -621,23 +601,6 @@ class CausalGraph:
         self.adj_matrix = np.where(weights_max.T > threshold, 1.0, 0.0)
         return self.adj_matrix
 
-    def _ancestors(self, adj_matrix):
-        """Find ancestors of each node in the directed graph described by the input adjacency matrix.
-
-        Args:
-            adj_matrix (np.ndarray(float)): binary matrix of shape (D,D) defining the links of a directed
-                graph.
-
-        Returns:
-            auto_sets (list): list of lists, such that auto_sets[i] is a list containing the indices of all
-                ancestors of node i in the graph
-        """
-        G = nx.DiGraph(adj_matrix)
-        auto_sets = []
-        for var in range(adj_matrix.shape[0]):
-            auto_sets.append(sorted(nx.ancestors(G, var) | {var}))
-        return auto_sets
-
     def find_communities(self, adj_matrix):
         """Find dynamical communities, i.e. groups of variables defining single nodes in the community causal graph.
 
@@ -652,59 +615,34 @@ class CausalGraph:
                 algorithm at which the community is identified, namely its level of autonomy. The keys are sorted
                 from the smallest to the largest level. Both 'comm_id' and 'level' start from 0.
         """
-        auto_sets = self._ancestors(adj_matrix)
-        # re-order minimal autonomous sets from smallest to largest size
-        sizes_auto_sets = [len(auto_set) for auto_set in auto_sets]
-        auto_sets = [auto_sets[i_sorted] for i_sorted in np.argsort(sizes_auto_sets)]
+        # minimal autonomous set of each variable (the variable and its ancestors), from the smallest to the largest
+        G = nx.DiGraph(adj_matrix)
+        auto_sets = [sorted(nx.ancestors(G, var) | {var}) for var in range(len(G))]
+        auto_sets_left = [auto_sets[i] for i in np.argsort([len(s) for s in auto_sets])]
 
-        comm_index = 0
-        level_index = 0
-        variables_assigned = []
+        # the id of a new community is the number of communities already found
         community_dictionary = {}
-        auto_sets_left = auto_sets.copy()
-
-        while len(auto_sets_left) != 0:
-            nvariables_left = len(auto_sets_left)
-            sets_sizes = [
-                len(auto_sets_left[i_comm]) for i_comm in range(nvariables_left)
-            ]
-            smallest_set_index = np.argmin(sets_sizes)
-            community_dictionary[comm_index, level_index] = auto_sets_left[
-                smallest_set_index
-            ]
-            variables_assigned.extend(auto_sets_left[smallest_set_index])
-            auto_sets_left.pop(
-                smallest_set_index
-            )  # delete set from list of autonomous sets
-            comm_index += 1
-
-            parallel_communities = (
-                0  # number of communities found to be autonomous at same level
-            )
-            auto_sets_left_temp = auto_sets_left.copy()
-            for try_set_index, try_set in enumerate(auto_sets_left):
-                intersection = set(variables_assigned).intersection(try_set)
-                if intersection == set():
-                    community_dictionary[comm_index, level_index] = auto_sets_left[
-                        try_set_index
-                    ]
-                    variables_assigned.extend(auto_sets_left[try_set_index])
-                    auto_sets_left_temp.pop(
-                        try_set_index - parallel_communities
-                    )  # delete set from list of minimal autonomous subsets
-                    comm_index += 1
-                    parallel_communities += 1
-            auto_sets_left = auto_sets_left_temp.copy()
-
-            for left_set_index, left_set in enumerate(auto_sets_left):
-                auto_sets_left[left_set_index] = list(
-                    set(left_set).difference(variables_assigned)
-                )
-            # delete empty lists
+        variables_assigned = []
+        level = 0
+        while auto_sets_left:
+            # the smallest set is a community at the current level, together with the following sets that do not
+            # share variables with the communities already found
+            smallest = auto_sets_left.pop(np.argmin([len(s) for s in auto_sets_left]))
+            community_dictionary[len(community_dictionary), level] = smallest
+            variables_assigned.extend(smallest)
+            auto_sets_next = []
+            for auto_set in auto_sets_left:
+                if set(variables_assigned).isdisjoint(auto_set):
+                    community_dictionary[len(community_dictionary), level] = auto_set
+                    variables_assigned.extend(auto_set)
+                else:
+                    auto_sets_next.append(auto_set)
+            # remove the assigned variables from the other sets, and delete the sets left empty
             auto_sets_left = [
-                set_left for set_left in auto_sets_left if len(set_left) > 0
+                list(set(s).difference(variables_assigned)) for s in auto_sets_next
             ]
-            level_index += 1
+            auto_sets_left = [s for s in auto_sets_left if s]
+            level += 1
 
         self.community_dictionary = community_dictionary
         return community_dictionary
@@ -716,31 +654,48 @@ class CausalGraph:
         type="community",
         savefig_name=None,
         variable_names=None,
+        weights_refine=None,
+        communities_and_lags=None,
+        threshold_refine=None,
         **kwargs,
     ):
-        """Show a visual representation of the dynamical communities on a graph.
+        """Show the community causal graph, possibly refined, or the graph of all the variables grouped in communities.
 
-        This function makes use of the library networkx (https://networkx.org/documentation/stable/index.html)
+        This function makes use of the library networkx (https://networkx.org/documentation/stable/index.html).
+        The community causal graph has one node per dynamical community, named A, B, ..., Z, A1, ..., and an edge
+        from a community to each community at a higher level whose variables are linked to its variables in
+        adj_matrix; the edges explained by indirect paths are then removed (transitive reduction). If the outputs of
+        the method 'find_direct_links_communities' are provided, the direct links found by the refinement step are
+        added to the graph.
 
         Args:
             community_dictionary (dict): dictionary with pairs (comm_id, level) as keys and lists containing
                 the indices of the variables in each dynamical community as values.
             adj_matrix (np.array(float)): matrix of shape (D,D) defining the links between the variables
                 after thresholding the matrix of the optimized weights.
-            type (str): type of graph where the dynamical communities are represented, possible options are
-                "community" (default) and "all-variable". If "community", a community causal graph where
-                each node represents a community is shown. If "all-variable", communities are represented
-                with different colors in a graph with all the original D variables in the time series.
+            type (str): type of graph, "community" (default) or "all-variable". If "community", the community
+                causal graph is drawn, with one node per community. If "all-variable", the graph of the D variables
+                of the time series is drawn, with the variables of each community close to each other and colored
+                according to the level of their community.
             savefig_name (str): path at which the picture of the final graph is saved, in the format given by
                 the file extension. If None (default), the figure is not saved.
             variable_names (np.array(str)): array of shape (D,) containing the names of the D variables.
                 Used only if type="community", to show the variable names in the printout of each community.
+            weights_refine (dict): final weights returned by the method 'find_direct_links_communities'. If not None,
+                a link from a cause community to an effect community is added when at least one weight of the cause
+                community is larger than threshold_refine in absolute value, at any time lag. Only with
+                type="community". Default is None (no refinement).
+            communities_and_lags (dict): communities and lags returned by the method 'find_direct_links_communities',
+                required with weights_refine. Default is None.
+            threshold_refine (float): weight threshold used with weights_refine (a warning is raised if some
+                weights are negative, as only their absolute values are considered). Default is None.
             **kwargs: customizable arguments used by the networkx library. If type="all-variable", these
                 include: 'scale','k1' and 'k2', 'cmap', 'width' and 'arrowsize'. If type="community", the
                 possible arguments are: 'node_color', 'node_size', 'width', 'arrowstyle', 'arrowsize'.
 
         Returns:
-            G (nx.diGraph object): final causal graph.
+            G (nx.DiGraph): community causal graph, including the links found by the refinement step if
+                weights_refine is not None.
         """
         assert (
             adj_matrix is not None
@@ -748,64 +703,63 @@ class CausalGraph:
         assert (
             community_dictionary is not None
         ), "Provide as intput the community dictionary computed with the method find_communities"
+        if type not in ("community", "all-variable"):
+            raise ValueError(
+                f'Unknown graph type "{type}". Choose among "community" and "all-variable".'
+            )
+        if weights_refine is not None and (
+            type != "community"
+            or communities_and_lags is None
+            or threshold_refine is None
+        ):
+            raise ValueError(
+                "The refinement (weights_refine) requires type='community', communities_and_lags and "
+                + "threshold_refine."
+            )
 
-        if type == "all-variable":
-            G_ = nx.from_numpy_array(adj_matrix, create_using=nx.DiGraph)
+        # names of the communities, printed only for the community graph
+        community_to_name, level_to_communities = _name_communities(
+            community_dictionary, variable_names, verbose=type == "community"
+        )
+        # community causal graph: an edge from each community to each community at a higher level, if at least a
+        # link is found between their variables, and then deletion of the edges explained by indirect paths
+        G = nx.DiGraph()
+        G.add_nodes_from(community_to_name.values())
+        for level, communities in level_to_communities.items():
+            for community_effect in communities:
+                for previous_level in range(level):
+                    for community_cause in level_to_communities[previous_level]:
+                        if adj_matrix[np.ix_(community_cause, community_effect)].any():
+                            G.add_edge(
+                                community_to_name[tuple(community_cause)],
+                                community_to_name[tuple(community_effect)],
+                            )
+        G = nx.transitive_reduction(G)
 
-            variable_to_community_id = {}
-            variable_to_level = {}
-
-            for element in community_dictionary.items():
-                for variable in element[1]:
-                    variable_to_community_id.update({variable: element[0][0]})
-                    variable_to_level.update({variable: element[0][1]})
-
-            communities = [
-                {v for v, comm_id in variable_to_community_id.items() if comm_id == k}
-                for k in set(variable_to_community_id.values())
-            ]
-            variables_at_level = [
-                {v for v, level in variable_to_level.items() if level == k}
-                for k in set(variable_to_level.values())
-            ]
-
-            assert (
-                len(communities) != 1
-            ), "Only one community is present. Try plotting with a standard function of networkx."
-
-            G = nx.DiGraph()
-            for comm in communities:
-                G.add_node(str(list(comm)))
-            for i in range(len(communities)):
-                present = list(communities[i])
-                level = variable_to_level[present[0]]
-                if level < len(variables_at_level) - 1:
-                    for step in range(1, len(variables_at_level) - level):
-                        future = list(variables_at_level[level + step])
-                        connections = np.where(adj_matrix[np.ix_(present, future)] != 0)
-                        for j in range(len(connections[0])):
-                            looking = future[connections[1][j]]
-                            final = communities[
-                                np.where(
-                                    [
-                                        looking in communities[i]
-                                        for i in range(len(communities))
-                                    ]
-                                )[0][0]
-                            ]
-                            G.add_edge(str(present), str(list(final)))
-
-            iter = [el for el in G.edges]
-            for edge in iter:
-                if (
-                    sum(
-                        1
-                        for _ in nx.all_simple_paths(G, source=edge[0], target=edge[1])
+        if type == "community":
+            if weights_refine is not None:
+                # add the direct links found by the refinement step
+                _warn_if_negative(weights_refine.values())
+                for (name_cause, name_effect), weights in weights_refine.items():
+                    mask_cause = (
+                        communities_and_lags[name_cause, name_effect][0] == name_cause
                     )
-                    > 1
-                ):
-                    G.remove_edge(edge[0], edge[1])
-
+                    weights_max = np.max(np.abs(weights), axis=0)  # over the time lags
+                    if (weights_max[mask_cause] > threshold_refine).any():
+                        G.add_edge(name_cause, name_effect)
+            options = {
+                "node_color": "gray",
+                "node_size": 3000,
+                "width": 3,
+                "arrowstyle": "-|>",
+                "arrowsize": 12,
+                **kwargs,
+            }
+            nx.draw_circular(G, arrows=True, with_labels=True, **options)
+        else:
+            assert (
+                len(community_dictionary) != 1
+            ), "Only one community is present. Try plotting with a standard function of networkx."
             options = {
                 "scale": 0.1,
                 "k1": 1,
@@ -813,29 +767,30 @@ class CausalGraph:
                 "cmap": plt.cm.Blues,
                 "width": 1,
                 "arrowsize": 12,
+                **kwargs,
             }
-            options.update(kwargs)
-
-            # Compute positions for the node clusters as if they were themselves nodes in a
-            # supergraph using a larger scale factor
+            # the positions of the communities in the community graph are the centers of their variables
             community_to_center = nx.spring_layout(G, k=options["k1"], seed=429)
-
-            # Use the "supernode" positions as the center of each node cluster
-            centers = list(community_to_center.values())
+            G_variables = nx.from_numpy_array(adj_matrix, create_using=nx.DiGraph)
             variable_to_position = {}
-            for center, comm in zip(centers, communities):
+            for community, name in community_to_name.items():
                 variable_to_position.update(
                     nx.spring_layout(
-                        nx.subgraph(G_, comm),
+                        nx.subgraph(G_variables, set(community)),
                         scale=options["scale"],
                         k=options["k2"],
-                        center=center,
+                        center=community_to_center[name],
                         seed=1430,
                     )
                 )
-
+            variable_to_level = {
+                variable: level
+                for level, communities in level_to_communities.items()
+                for community in communities
+                for variable in community
+            }
             nx.draw(
-                G_,
+                G_variables,
                 pos=variable_to_position,
                 node_color=[variable_to_level[i] for i in range(len(adj_matrix))],
                 cmap=options["cmap"],
@@ -843,35 +798,10 @@ class CausalGraph:
                 width=options["width"],
                 arrowsize=options["arrowsize"],
             )
-            if savefig_name is not None:
-                plt.savefig(savefig_name, dpi=300, bbox_inches="tight")
-            plt.show()
-            return G
-
-        elif type == "community":
-            community_to_name, level_to_communities = _name_communities(
-                community_dictionary, variable_names
-            )
-            # one node per community, and an edge from each community to each community at a higher level, if at
-            # least a link is found between their variables
-            G = nx.DiGraph()
-            G.add_nodes_from(community_to_name.values())
-            for level, communities in level_to_communities.items():
-                for community_effect in communities:
-                    for previous_level in range(level):
-                        for community_cause in level_to_communities[previous_level]:
-                            if adj_matrix[
-                                np.ix_(community_cause, community_effect)
-                            ].any():
-                                G.add_edge(
-                                    community_to_name[tuple(community_cause)],
-                                    community_to_name[tuple(community_effect)],
-                                )
-
-            # delete edges in presence of indirect paths
-            G = nx.transitive_reduction(G)
-            _draw_community_graph(G, savefig_name, **kwargs)
-            return G
+        if savefig_name is not None:
+            plt.savefig(savefig_name, dpi=300, bbox_inches="tight")
+        plt.show()
+        return G
 
     def find_direct_links_communities(  # noqa: C901
         self,
@@ -942,21 +872,6 @@ class CausalGraph:
             imbs_final (dict): dictionary containing as keys the tuples
                 (community_name_cause, community_name_effect), and as values the final DIIs.
         """
-
-        def find_mediators(graph, node_start, node_end):
-            all_paths = list(
-                nx.all_simple_paths(graph, source=node_start, target=node_end)
-            )
-            if not all_paths:
-                return []
-
-            # Get intermediates (excluding A and B) for each path
-            intermediates_per_path = [set(path[1:-1]) for path in all_paths]
-
-            # Find union across all path intermediates (sorted, for a reproducible order of the weights)
-            mediators = sorted(set.union(*intermediates_per_path))
-            return mediators
-
         community_to_name, level_to_communities = _name_communities(
             community_dictionary
         )
@@ -1007,10 +922,11 @@ class CausalGraph:
                 # ...find all its ancestor communities...
                 effect_ancestors_names = set(nx.ancestors(community_graph, name_effect))
 
-                # ...and take each ancestor (not a parent!) community as putative cause...
-                for name_cause in list(
+                # ...and take each ancestor (not a parent!) community as putative cause, in alphabetical order (the
+                # iteration order of a set of strings changes between Python sessions)...
+                for name_cause in sorted(
                     effect_ancestors_names.difference(
-                        list(community_graph.predecessors(name_effect))
+                        community_graph.predecessors(name_effect)
                     )
                 ):
                     pair = (name_cause, name_effect)
@@ -1029,9 +945,12 @@ class CausalGraph:
                         )
                         continue
 
-                    # find mediating communities between cause and effect
-                    mediator_names = find_mediators(
-                        community_graph, name_cause, name_effect
+                    # mediating communities: those on a path from the cause to the effect, i.e., in the (acyclic)
+                    # community graph, the descendants of the cause that are ancestors of the effect (sorted, for a
+                    # reproducible order of the weights)
+                    mediator_names = sorted(
+                        nx.descendants(community_graph, name_cause)
+                        & effect_ancestors_names
                     )
 
                     # groups of variables sharing the same weight in space A, in the order of the output weights:
@@ -1126,54 +1045,3 @@ class CausalGraph:
             imbs_training,
             imbs_final,
         )
-
-    def community_graph_refinement(
-        self,
-        community_graph,
-        community_dictionary,
-        weights_refine,
-        communities_and_lags,
-        variable_names,
-        threshold,
-        savefig_name=None,
-        **kwargs,
-    ):
-        """Show a visual representation of the dynamical communities on a graph, after the refinement step.
-
-        This function makes use of the library networkx (https://networkx.org/documentation/stable/index.html)
-
-        Args:
-            community_graph (networkx.DiGraph): output of method 'community_graph_visualization', with option
-                type="community".
-            community_dictionary (dict): dictionary with pairs (comm_id, level) as keys and lists containing
-                the indices of the variables in each dynamical community as values.
-            weights_refine (dict): output weights of method 'find_direct_links_communities'.
-            communities_and_lags (dict): output communities and lags of method 'find_direct_links_communities'.
-            variable_names (np.array(str)): array of shape (D,) containing the names of the D variables.
-            threshold (float): weight threshold above which a direct link between two communities is drawn. It is
-                applied to the absolute values of the weights (a warning is raised if some weights are negative).
-            savefig_name (str): path at which the picture of the final graph is saved, in the format given by
-                the file extension. If None (default), the figure is not saved.
-            **kwargs: customizable arguments used by the networkx library. The possible arguments are:
-                'node_color', 'node_size', 'width', 'arrowstyle', 'arrowsize'.
-
-        Returns:
-            G (nx.diGraph object): refined community causal graph.
-        """
-        assert (
-            community_dictionary is not None
-        ), "Provide as intput the community dictionary computed with the method find_communities"
-
-        G = community_graph.copy()
-        _name_communities(community_dictionary, variable_names)  # print the names
-        _warn_if_negative(weights_refine.values())
-
-        # connect each tested pair of communities if at least one weight of the cause community exceeds the
-        # threshold, at any time lag
-        for (name_cause, name_effect), weights in weights_refine.items():
-            mask_cause = communities_and_lags[name_cause, name_effect][0] == name_cause
-            if (np.max(np.abs(weights), axis=0)[mask_cause] > threshold).any():
-                G.add_edge(str(name_cause), str(name_effect))
-
-        _draw_community_graph(G, savefig_name, **kwargs)
-        return G
