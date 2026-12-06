@@ -160,6 +160,18 @@ class _TrainState(NamedTuple):
     opt_state: Any
 
 
+class GreedySelectionResults(NamedTuple):
+    """Output of the methods 'forward_greedy_feature_selection' and 'backward_greedy_feature_selection'.
+
+    See the 'Returns' section of 'forward_greedy_feature_selection'.
+    """
+
+    best_feature_sets: list
+    best_diis: list
+    best_diis_training: list
+    best_weights_list: list
+
+
 # CLASS TO OPTIMIZE THE DIFFERENTIAL INFORMATION IMBALANCE
 # ----------------------------------------------------------------------------------------------
 
@@ -1074,6 +1086,9 @@ class DiffImbalance:
             seed (int): seed for random number generation. Default is 0.
 
         Returns:
+            results (GreedySelectionResults): named tuple with the fields below, which can be accessed by name (e.g.
+                results.best_feature_sets) or unpacked as best_feature_sets, best_diis, best_diis_training,
+                best_weights_list = results.
             best_feature_sets (list): list of lists, where each sublist contains the indices of the selected
                 features at each iteration.
             best_diis (list): list of DII values corresponding to each set of selected features.
@@ -1144,7 +1159,7 @@ class DiffImbalance:
         valid_features = np.isfinite(single_feature_diis)
         if not np.any(valid_features):
             print("ERROR: All single features failed during training!")
-            return [], [], [], []
+            return GreedySelectionResults([], [], [], [])
 
         # Select the best n_best single features (only from valid ones)
         valid_indices = np.where(valid_features)[0]
@@ -1312,7 +1327,9 @@ class DiffImbalance:
             if len(best_feature_sets[-1]) == n_features:
                 break
 
-        return best_feature_sets, best_diis, best_diis_training, best_weights_list
+        return GreedySelectionResults(
+            best_feature_sets, best_diis, best_diis_training, best_weights_list
+        )
 
     def backward_greedy_feature_selection(  # noqa: C901
         self,
@@ -1340,12 +1357,8 @@ class DiffImbalance:
             seed (int): seed for random number generation. Default is 0.
 
         Returns:
-            best_feature_sets (list): list of lists, where each sublist contains the indices of the selected
-                features at each iteration.
-            best_diis (list): list of DII values corresponding to each set of selected features.
-            best_diis_training (list): list of arrays containing the DII during the training of each set of
-                selected features (see 'imbs_training' in 'train').
-            best_weights_list (list): list of arrays containing the optimal weights for each set of selected features.
+            results (GreedySelectionResults): named tuple with the same fields as the output of the method
+                'forward_greedy_feature_selection', for the feature sets selected at each iteration.
         """
         if self.l1_strength != 0.0:
             warnings.warn(
@@ -1518,4 +1531,6 @@ class DiffImbalance:
             print(f"Selected {n_best_actual} best candidates for next iteration")
             print("------------------------------------------------")
 
-        return best_feature_sets, best_diis, best_diis_training, best_weights_list
+        return GreedySelectionResults(
+            best_feature_sets, best_diis, best_diis_training, best_weights_list
+        )

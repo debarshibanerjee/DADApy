@@ -25,6 +25,7 @@ or with the environment variable JAX_PLATFORMS=cpu.
 import itertools
 import string
 import warnings
+from typing import NamedTuple
 
 import matplotlib.pyplot as plt
 import networkx as nx
@@ -100,6 +101,36 @@ def _warn_if_negative(weights):
             + "their absolute values are considered.",
             stacklevel=3,
         )
+
+
+# OUTPUTS OF THE METHODS: named tuples, whose fields are accessed by name or by unpacking, as tuples
+# ----------------------------------------------------------------------------------------------
+
+
+class PresentToFutureResults(NamedTuple):
+    """Output of the method 'optimize_present_to_future' of the CausalGraph class (see its 'Returns' section)."""
+
+    weights_final: np.ndarray
+    imbs_training: np.ndarray
+    imbs_final: np.ndarray | None
+
+
+class ImbalanceGainResults(NamedTuple):
+    """Output of the method 'return_diff_imbalance_gain' of the CausalGraph class (see its 'Returns' section)."""
+
+    imbalance_gains: np.ndarray
+    weights_final: np.ndarray
+    imbs_training: np.ndarray
+    imbs_final: np.ndarray
+
+
+class DirectLinksResults(NamedTuple):
+    """Output of the method 'find_direct_links_communities' of the CausalGraph class (see its 'Returns' section)."""
+
+    weights_final: dict
+    communities_and_lags: dict
+    imbs_training: dict
+    imbs_final: dict
 
 
 class CausalGraph:
@@ -454,6 +485,8 @@ class CausalGraph:
                 constant learning rate (learning_rate_decay=None). Default is 1 (weights at the end of the training).
 
         Returns:
+            results (PresentToFutureResults): named tuple with the fields below, which can be accessed by name (e.g.
+                results.weights_final) or unpacked as weights_final, imbs_training, imbs_final = results.
             weights_final (np.array(float)): array of shape (n_target_variables, n_time_lags, D) containing the
                 D final scaling weights for each optimization, where D is the number of variables in the time series.
                 If embedding_dim_present > 1 and share_embedding_weights is False, the shape is
@@ -579,7 +612,7 @@ class CausalGraph:
             "The axes 'target variable' and 'time lag' follow the order of 'target_variables' and 'time_lags'; "
             + "epoch 0 corresponds to the initial weights.",
         )
-        return weights_final, imbs_training, imbs_final
+        return PresentToFutureResults(weights_final, imbs_training, imbs_final)
 
     def return_diff_imbalance_gain(  # noqa: C901
         self,
@@ -665,6 +698,9 @@ class CausalGraph:
                 'optimize_present_to_future'.
 
         Returns:
+            results (ImbalanceGainResults): named tuple with the fields below, which can be accessed by name (e.g.
+                results.imbalance_gains) or unpacked as imbalance_gains, weights_final, imbs_training, imbs_final =
+                results.
             imbalance_gains (np.ndarray(float)): array of shape (n_time_lags,) containing the Imbalance Gain for each
                 time lag. Also accessible as attribute of the CausalGraph object.
             weights_final (np.ndarray(float)): array of shape (n_time_lags, 2, n_weights) containing the final weights
@@ -803,7 +839,9 @@ class CausalGraph:
             "The axis 'time lag' follows the order of 'time_lags'; the weights are ordered as the cause, effect and "
             + "conditioning groups; epoch 0 corresponds to the initial weights.",
         )
-        return imbalance_gains, weights_final, imbs_training, imbs_final
+        return ImbalanceGainResults(
+            imbalance_gains, weights_final, imbs_training, imbs_final
+        )
 
     def compute_adj_matrix(self, weights, threshold):
         """Compute the adjacency matrix from the optimal weights returned by optimize_present_to_future.
@@ -1098,6 +1136,9 @@ class CausalGraph:
                 'optimize_present_to_future'.
 
         Returns:
+            results (DirectLinksResults): named tuple with the fields below, which can be accessed by name (e.g.
+                results.weights_final) or unpacked as weights_final, communities_and_lags, imbs_training, imbs_final =
+                results.
             weights_final (dict): dictionary containing the final optimization weights for each pair
                 of communities linked through indirect paths in the community causal graph. The keys
                 are tuples (community_name_cause, community_name_effect), while the values are
@@ -1269,9 +1310,6 @@ class CausalGraph:
                 else ""
             )
         )
-        return (
-            weights_final,
-            communities_and_lags,
-            imbs_training,
-            imbs_final,
+        return DirectLinksResults(
+            weights_final, communities_and_lags, imbs_training, imbs_final
         )
