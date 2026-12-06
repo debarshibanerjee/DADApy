@@ -50,7 +50,7 @@ def test_CausalGraph_optimization():
         time_lags=time_lags,
         num_samples=num_samples,
         target_variables="all",
-        save_weights=False,
+        save_weights_train=False,
         embedding_dim_present=1,
         embedding_dim_future=1,
         embedding_time=1,
@@ -99,7 +99,7 @@ def test_CausalGraph_periods_standardization():
         time_lags=[1],
         num_samples=200,
         target_variables="all",
-        save_weights=False,
+        save_weights_train=False,
         num_epochs=10,
         k=5,
     )

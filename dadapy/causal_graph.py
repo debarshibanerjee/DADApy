@@ -75,6 +75,19 @@ def _name_communities(community_dictionary, variable_names=None, verbose=True):
     return community_to_name, level_to_communities
 
 
+def _print_outputs(outputs, note):
+    """Print the shape and the meaning of the axes of the output arrays of a method, followed by a note.
+
+    Args:
+        outputs (dict): name of each output array, as key, and pair (array, list of the names of its axes), as value.
+        note (str): text printed after the list of the arrays.
+    """
+    print("Output arrays (also accessible as attributes of the CausalGraph object):")
+    for name, (array, axes) in outputs.items():
+        print(f"- {name}: shape {array.shape} = ({', '.join(axes)})")
+    print(note)
+
+
 def _warn_if_negative(weights):
     """Warn that only the absolute values of the weights are used, if some weights are negative.
 
@@ -136,7 +149,14 @@ class CausalGraph:
         self.adj_matrix = None
         self.community_dictionary = None
 
-        # graph refinement (direct vs indirect links beteween communities)
+        # outputs for Imbalance Gain
+        self.imbalance_gains = None
+        self.weights_final_gain = None
+        self.weights_training_gain = None
+        self.imbs_training_gain = None
+        self.imbs_final_gain = None
+
+        # outputs for graph refinement (direct vs indirect links beteween communities)
         self.weights_final_refine = None
         self.communities_and_lags_refine = None
         self.imbs_training_refine = None
@@ -287,28 +307,23 @@ class CausalGraph:
         )  # convert to shape (num_samples, n_variables, n_shifts)
         return samples.reshape((samples.shape[0], -1))
 
-    def _column_periods(self, variables, n_shifts=1):
-        """Return the periods of the columns extracted by the method '_extract_samples'.
+    def _optimize_dii(
+        self, t0s, blocks_A, block_B, bar_label, compute_imb_final, **dii_kwargs
+    ):
+        """Optimize the DII from space A to space B, both made of blocks of variables at given time shifts.
+
+        The columns of each block (variables, time_shifts) are the variables at the times t0s + time_shifts, ordered
+        as in the method '_extract_samples'; space A is the concatenation of the blocks in blocks_A. The weights are
+        shared according to the argument 'params_groups' of the DiffImbalance class, and the seed is the one of the
+        CausalGraph object.
 
         Args:
-            variables (list(int), np.ndarray(int)): indices of the extracted variables.
-            n_shifts (int): number of time shifts of each variable. Default is 1.
-
-        Returns:
-            periods (np.ndarray(float)): array of shape (n_variables * n_shifts,), with the columns ordered as in
-                '_extract_samples'; None if the attribute 'periods' is None.
-        """
-        if self.periods is None:
-            return None
-        return np.repeat(self.periods[variables], n_shifts)
-
-    def _train_dii(self, bar_label, compute_imb_final, **dii_kwargs):
-        """Optimize the DII with the DiffImbalance class, with the seed of the CausalGraph object.
-
-        Args:
+            t0s (np.ndarray(int) or int): times t=0 returned by the method '_select_times'.
+            blocks_A (list(tuple)): blocks (variables, time_shifts) of space A.
+            block_B (tuple): block (variables, time_shifts) of space B.
             bar_label (str): label on the tqdm training bar.
             compute_imb_final (bool): whether to compute the final DII over the full data set.
-            **dii_kwargs: arguments of the DiffImbalance class (data_A, data_B, periods_A, ...).
+            **dii_kwargs: other arguments of the DiffImbalance class (num_epochs, params_groups, ...).
 
         Returns:
             weights_training (np.ndarray(float)): array of shape (num_epochs+1, n_params), weights during training.
@@ -316,7 +331,23 @@ class CausalGraph:
             weights_final (np.ndarray(float)): array of shape (n_params,), final weights.
             imb_final (float): final DII over the full data set, None if compute_imb_final is False.
         """
-        dii = DiffImbalance(seed=self.seed, **dii_kwargs)
+
+        def extract(variables, time_shifts):
+            samples = self._extract_samples(t0s, np.asarray(time_shifts), variables)
+            if self.periods is None:
+                return samples, None
+            return samples, np.repeat(self.periods[variables], len(time_shifts))
+
+        data_A, periods_A = zip(*(extract(*block) for block in blocks_A))
+        data_B, periods_B = extract(*block_B)
+        dii = DiffImbalance(
+            data_A=np.concatenate(data_A, axis=1),
+            data_B=data_B,
+            periods_A=None if self.periods is None else np.concatenate(periods_A),
+            periods_B=periods_B,
+            seed=self.seed,
+            **dii_kwargs,
+        )
         weights_training, imbs_training = dii.train(bar_label=bar_label)
         imb_final = dii.return_final_dii() if compute_imb_final else None
         return weights_training, imbs_training, np.asarray(dii.params_final), imb_final
@@ -330,7 +361,7 @@ class CausalGraph:
         embedding_time=1,
         share_embedding_weights=False,
         target_variables="all",
-        save_weights=False,
+        save_weights_train=False,
         num_epochs=200,
         batches_per_epoch=1,
         track_full_loss=False,
@@ -370,7 +401,7 @@ class CausalGraph:
             target_variables (str or list(int), np.array(int)): list or np.array of the target variables
                 defining the distance space in the future. Default is "all", for which the optimization is
                 iterated over all variables as target.
-            save_weights (bool): whether to save or not the weights during training, rather than only the final
+            save_weights_train (bool): whether to save or not the weights during training, rather than only the final
                 weights. If True, weights are saved in the attribute 'weights_training' of the CausalGraph object,
                 which is an array of shape (n_target_variables, n_time_lags, num_epochs+1, D), or
                 (n_target_variables, n_time_lags, num_epochs+1, D, embedding_dim_present) if embedding_dim_present > 1
@@ -443,12 +474,13 @@ class CausalGraph:
             embedding_time,
             discard_close_ind,
         )
-        # present space: all variables at times t=0, -1, ... (time-delay embeddings)
-        coords_present = self._extract_samples(
-            t0s,
-            -embedding_time * np.arange(embedding_dim_present),
+        # present space: all variables at times t=0, -1, ... (time-delay embeddings); future space: target variable
+        # at times t=tau, tau-1, ...
+        block_present = (
             np.arange(self.num_variables),
+            -embedding_time * np.arange(embedding_dim_present),
         )
+        shifts_future = -embedding_time * np.arange(embedding_dim_future)
 
         if isinstance(target_variables, str) and target_variables == "all":
             target_variables = np.arange(self.num_variables)
@@ -470,7 +502,7 @@ class CausalGraph:
         weights_final = np.zeros(
             (len(target_variables), len(time_lags)) + weights_shape
         )
-        if save_weights is True:
+        if save_weights_train is True:
             weights_training = np.zeros(
                 (len(target_variables), len(time_lags), num_epochs + 1) + weights_shape
             )
@@ -480,10 +512,6 @@ class CausalGraph:
 
         # arguments of the DiffImbalance class shared by all the optimizations
         dii_kwargs = dict(
-            data_A=coords_present,
-            periods_A=self._column_periods(
-                np.arange(self.num_variables), embedding_dim_present
-            ),
             num_epochs=num_epochs,
             batches_per_epoch=batches_per_epoch,
             track_full_loss=track_full_loss,
@@ -504,29 +532,25 @@ class CausalGraph:
         # loop over target variables and time lags
         for i_var, target_var in enumerate(target_variables):
             for j_tau, tau in enumerate(time_lags):
-                w_train, imbs_training[i_var, j_tau], w_final, imb = self._train_dii(
+                w_train, imbs_training[i_var, j_tau], w_final, imb = self._optimize_dii(
+                    t0s,
+                    [block_present],
+                    ([target_var], tau + shifts_future),
                     bar_label=f"target_var={target_var}, tau={tau}",
                     compute_imb_final=compute_imb_final,
-                    # future space: target variable at times t=tau, tau-1, ... (time-delay embeddings)
-                    data_B=self._extract_samples(
-                        t0s,
-                        tau - embedding_time * np.arange(embedding_dim_future),
-                        [target_var],
-                    ),
-                    periods_B=self._column_periods([target_var], embedding_dim_future),
                     **dii_kwargs,
                 )
                 weights_final[i_var, j_tau] = w_final.reshape(weights_shape)
                 if compute_imb_final:
                     imbs_final[i_var, j_tau] = imb
-                if save_weights is True:
+                if save_weights_train is True:
                     weights_training[i_var, j_tau] = w_train.reshape(
                         (num_epochs + 1,) + weights_shape
                     )
 
         self.weights_final = weights_final
         self.imbs_training = imbs_training
-        if save_weights:
+        if save_weights_train:
             self.weights_training = weights_training
         self.imbs_final = imbs_final
 
@@ -543,23 +567,243 @@ class CausalGraph:
             ),
             "imbs_training": (imbs_training, ["target variable", "time lag", "epoch"]),
         }
-        if save_weights:
+        if save_weights_train:
             outputs["weights_training"] = (
                 weights_training,
                 ["target variable", "time lag", "epoch"] + axes_weights,
             )
         if compute_imb_final:
             outputs["imbs_final"] = (imbs_final, ["target variable", "time lag"])
-        print(
-            "Output arrays (also accessible as attributes of the CausalGraph object):"
-        )
-        for name, (array, axes) in outputs.items():
-            print(f"- {name}: shape {array.shape} = ({', '.join(axes)})")
-        print(
+        _print_outputs(
+            outputs,
             "The axes 'target variable' and 'time lag' follow the order of 'target_variables' and 'time_lags'; "
-            + "epoch 0 corresponds to the initial weights."
+            + "epoch 0 corresponds to the initial weights.",
         )
         return weights_final, imbs_training, imbs_final
+
+    def return_diff_imbalance_gain(  # noqa: C901
+        self,
+        cause_variables,
+        effect_variables,
+        time_lags,
+        conditioning_variables=None,
+        conditioning_time="present",
+        num_samples=None,
+        embedding_dim_present=1,
+        embedding_dim_future=1,
+        embedding_time=1,
+        cause_params_groups=None,
+        effect_params_groups=None,
+        conditioning_params_groups=None,
+        time_lag_max=None,
+        save_weights_train=False,
+        num_epochs=200,
+        batches_per_epoch=1,
+        track_full_loss=False,
+        l1_strength=0.0,
+        point_adapt_lambda=True,
+        k=1,
+        lambda_factor=0.1,
+        params_init=None,
+        optimizer_name="adam",
+        learning_rate=1e-2,
+        learning_rate_decay=None,
+        learning_rate_final=None,
+        discard_close_ind=0,
+        num_epochs_average=1,
+    ):
+        """Compute the Imbalance Gain from the cause variables to the effect variables, using the DII.
+
+        The Imbalance Gain (Del Tatto et al., PNAS 2024) quantifies how much the present of a putative cause X improves
+        the prediction of the future of an effect Y, with respect to the present of Y alone:
+            gain = (DII(Y(0) -> Y(tau)) - DII((X(0), Y(0)) -> Y(tau))) / DII(Y(0) -> Y(tau)),
+        where the weights of X(0) and Y(0) in the joint space are optimized. The baseline DII(Y(0) -> Y(tau)) is
+        optimized only if Y(0) has more than one weight, as a single weight does not change the DII. X(0) and Y(0)
+        contain each variable at times t=0, -embedding_time, ..., and Y(tau) at times t=tau, tau-embedding_time, ...
+        (time-delay embeddings); the samples are the same for all the time lags. Since the weights are optimized and
+        scored on the same samples, a cause carrying no information yields a small positive gain, which can be
+        estimated by shuffling the cause among the samples; the gain can also be slightly negative.
+
+        With conditioning variables Z, the conditioning set (Y, Z) replaces Y(0) in both spaces:
+            gain = (DII((Y, Z) -> Y(tau)) - DII((X(0), Y, Z) -> Y(tau))) / DII((Y, Z) -> Y(tau)),
+        with Y and Z taken at the times set by 'conditioning_time'. With conditioning_time="tau-1" and Z containing all
+        the other drivers of Y, for first-order Markov dynamics the conditioning set carries all the information on
+        Y(tau) except the one of a direct link X->Y, so that indirect links X->Z->Y yield no gain (as in the
+        refinement step of the method 'find_direct_links_communities'). With conditioning_time="present", the paths
+        X(0)->Z(t)->Y(tau) with 0<t<tau are not blocked, so indirect links can yield a gain for tau>1; the two choices
+        coincide for tau=1.
+
+        Args:
+            cause_variables (list(int), np.ndarray(int)): indices of the variables of the putative cause X.
+            effect_variables (list(int), np.ndarray(int)): indices of the variables of the effect Y.
+            conditioning_variables (list(int), np.ndarray(int)): indices of the conditioning variables Z. The cause,
+                effect and conditioning variables must be disjoint. Default is None (no conditioning variables).
+            conditioning_time (str): times of the conditioning set (Y, Z): "present" for t=0, -embedding_time, ...,
+                as X(0); "tau-1" for t=tau-1, tau-1-embedding_time, ... Default is "present", which gives the
+                Imbalance Gain defined above when conditioning_variables is None.
+            cause_params_groups (list(int)): number of consecutive columns of X(0) sharing each weight, with the
+                columns ordered by variable and then by time-delay component; for example,
+                [embedding_dim_present] * len(cause_variables) optimizes one weight per variable. Default is None, for
+                which all the columns of X(0) share a single weight.
+            effect_params_groups (list(int)): same as cause_params_groups, for Y in the conditioning set.
+            conditioning_params_groups (list(int)): same as cause_params_groups, for Z.
+            time_lag_max (int): largest time lag for which the samples are selected. Default is None, for which it
+                is the largest of time_lags; set it to compute a subset of the time lags on the same samples.
+            save_weights_train (bool): whether to save the weights during the training in the attribute
+                'weights_training_gain', of shape (n_time_lags, 2, num_epochs+1, n_weights). Default is False.
+            params_init (np.ndarray(float)): array of shape (n_weights,) containing the initial weights of the joint
+                space, ordered as cause, effect and conditioning groups, with n_weights the total number of groups. It
+                is rescaled to unit norm, and the baseline starts from the weights of the effect and conditioning
+                groups; a weight initialized to 0 is never updated. Default is None, for which the weights are all
+                equal.
+            time_lags, num_samples, embedding_dim_present, embedding_dim_future, embedding_time, discard_close_ind:
+                see the method 'optimize_present_to_future'.
+            num_epochs, batches_per_epoch, track_full_loss, num_epochs_average: see the method
+                'optimize_present_to_future'.
+            k, lambda_factor, point_adapt_lambda, l1_strength: see the method 'optimize_present_to_future'.
+            optimizer_name, learning_rate, learning_rate_decay, learning_rate_final: see the method
+                'optimize_present_to_future'.
+
+        Returns:
+            imbalance_gains (np.ndarray(float)): array of shape (n_time_lags,) containing the Imbalance Gain for each
+                time lag. Also accessible as attribute of the CausalGraph object.
+            weights_final (np.ndarray(float)): array of shape (n_time_lags, 2, n_weights) containing the final weights
+                of the baseline (index 0 along axis 1) and of the joint space (index 1), ordered as cause, effect and
+                conditioning groups; the weights of the cause groups are 0 in the baseline. Also accessible as attribute
+                'weights_final_gain'.
+            imbs_training (np.ndarray(float)): array of shape (n_time_lags, 2, num_epochs+1) containing the DII of
+                the baseline and of the joint space during the training (constant for a baseline that is not
+                optimized). Also accessible as attribute 'imbs_training_gain'.
+            imbs_final (np.ndarray(float)): array of shape (n_time_lags, 2) containing the final DII of the baseline
+                and of the joint space, computed over the full data set. Also accessible as attribute
+                'imbs_final_gain'.
+        """
+        # variables of X, Y and Z (if any)
+        variables = [np.atleast_1d(cause_variables), np.atleast_1d(effect_variables)]
+        if conditioning_variables is not None:
+            variables.append(np.atleast_1d(conditioning_variables))
+        all_variables = np.concatenate(variables)
+        if len(np.unique(all_variables)) < len(all_variables):
+            raise ValueError(
+                "cause_variables, effect_variables and conditioning_variables must be disjoint."
+            )
+        if conditioning_time not in ("present", "tau-1"):
+            raise ValueError('conditioning_time must be "present" or "tau-1".')
+        if time_lag_max is None:
+            time_lag_max = max(time_lags)
+        assert time_lag_max >= max(time_lags), "time_lag_max < max(time_lags)."
+        t0s, discard_close_samples = self._select_times(
+            num_samples,
+            [time_lag_max],
+            embedding_dim_present,
+            embedding_dim_future,
+            embedding_time,
+            discard_close_ind,
+        )
+
+        # time shifts of X(0), and of Y and Z for conditioning_time="present": t=0, -embedding_time, ...; time shifts
+        # of Y(tau) with respect to tau: t=tau, tau-embedding_time, ...
+        shifts_present = -embedding_time * np.arange(embedding_dim_present)
+        shifts_future = -embedding_time * np.arange(embedding_dim_future)
+        # weight groups of X, Y and Z (by default, a single weight for each of them), for the baseline (Y, Z) and for
+        # the joint space (X, Y, Z)
+        groups = [
+            [len(v) * len(shifts_present)] if g is None else list(g)
+            for v, g in zip(
+                variables,
+                [cause_params_groups, effect_params_groups, conditioning_params_groups],
+            )
+        ]
+        groups_baseline = sum(groups[1:], [])
+        groups_joint = groups[0] + groups_baseline
+        n_weights = len(groups_joint)
+
+        # initial weights with unit norm, for the baseline and for the joint space
+        inits = [None, None]
+        if params_init is not None:
+            params_init = np.asarray(params_init, dtype=float)
+            inits = [
+                w / np.linalg.norm(w)
+                for w in (params_init[len(groups[0]) :], params_init)
+            ]
+        dii_kwargs = dict(
+            batches_per_epoch=batches_per_epoch,
+            track_full_loss=track_full_loss,
+            l1_strength=l1_strength,
+            point_adapt_lambda=point_adapt_lambda,
+            k=k,
+            lambda_factor=lambda_factor,
+            optimizer_name=optimizer_name,
+            learning_rate=learning_rate,
+            learning_rate_decay=learning_rate_decay,
+            learning_rate_final=learning_rate_final,
+            discard_close_ind=discard_close_samples,
+        )
+        # baseline (index 0) and joint space (index 1): label, index of the first block (X, Y, Z) of space A, weight
+        # groups, initial weights and whether to optimize the weights (the baseline only if it has more than one)
+        spaces = [
+            ("baseline", 1, groups_baseline, inits[0], len(groups_baseline) > 1),
+            ("joint space", 0, groups_joint, inits[1], True),
+        ]
+
+        # initialize output variables
+        weights_final = np.zeros((len(time_lags), 2, n_weights))
+        imbs_training = np.zeros((len(time_lags), 2, num_epochs + 1))
+        imbs_final = np.zeros((len(time_lags), 2))
+        if save_weights_train:
+            weights_training = np.zeros((len(time_lags), 2, num_epochs + 1, n_weights))
+
+        for j_tau, tau in enumerate(time_lags):
+            # blocks X(0), Y, Z, with Y and Z at the times set by conditioning_time
+            shift_conditioning = tau - 1 if conditioning_time == "tau-1" else 0
+            blocks = [(variables[0], shifts_present)] + [
+                (v, shifts_present + shift_conditioning) for v in variables[1:]
+            ]
+            for i_space, (label, i_first, groups_A, init, trained) in enumerate(spaces):
+                w_train, imbs, w_final, imb = self._optimize_dii(
+                    t0s,
+                    blocks[i_first:],
+                    (variables[1], tau + shifts_future),
+                    bar_label=f"{label}, tau={tau}",
+                    compute_imb_final=True,
+                    params_groups=groups_A,
+                    params_init=init,
+                    num_epochs=num_epochs if trained else 0,
+                    num_epochs_average=num_epochs_average if trained else 1,
+                    **dii_kwargs,
+                )
+                # the weights of the baseline are those of the last (effect and conditioning) groups; an untrained
+                # baseline has a single training step, repeated for all the epochs
+                weights_final[j_tau, i_space, -len(groups_A) :] = w_final
+                imbs_training[j_tau, i_space] = imbs
+                imbs_final[j_tau, i_space] = imb
+                if save_weights_train:
+                    weights_training[j_tau, i_space, :, -len(groups_A) :] = w_train
+        imbalance_gains = (imbs_final[:, 0] - imbs_final[:, 1]) / imbs_final[:, 0]
+
+        self.imbalance_gains = imbalance_gains
+        self.weights_final_gain = weights_final
+        self.imbs_training_gain = imbs_training
+        self.imbs_final_gain = imbs_final
+        axes = ["time lag", "space (baseline, joint)"]
+        outputs = {
+            "imbalance_gains": (imbalance_gains, ["time lag"]),
+            "weights_final_gain": (weights_final, axes + ["weight"]),
+            "imbs_training_gain": (imbs_training, axes + ["epoch"]),
+            "imbs_final_gain": (imbs_final, axes),
+        }
+        if save_weights_train:
+            self.weights_training_gain = weights_training
+            outputs["weights_training_gain"] = (
+                weights_training,
+                axes + ["epoch", "weight"],
+            )
+        _print_outputs(
+            outputs,
+            "The axis 'time lag' follows the order of 'time_lags'; the weights are ordered as the cause, effect and "
+            + "conditioning groups; epoch 0 corresponds to the initial weights.",
+        )
+        return imbalance_gains, weights_final, imbs_training, imbs_final
 
     def compute_adj_matrix(self, weights, threshold):
         """Compute the adjacency matrix from the optimal weights returned by optimize_present_to_future.
@@ -904,6 +1148,8 @@ class CausalGraph:
             discard_close_ind=discard_close_samples,
             num_epochs_average=num_epochs_average,
         )
+        # time shifts of space B with respect to tau: t=tau, tau-embedding_time, ... (time-delay embeddings)
+        shifts_future = -embedding_time * np.arange(embedding_dim_future)
 
         # initialize output variables
         imbs_training = {}
@@ -967,10 +1213,6 @@ class CausalGraph:
                         list(name_to_community[name]) for name, _ in groups_A
                     ]
                     params_groups = [len(variables) for variables in variables_A]
-                    periods_A = self._column_periods(np.concatenate(variables_A))
-                    periods_B = self._column_periods(
-                        community_effect, embedding_dim_future
-                    )
 
                     # initialize output variables
                     imbs_training[pair] = np.zeros((len(time_lags), num_epochs + 1))
@@ -990,32 +1232,20 @@ class CausalGraph:
                     # LOOP OVER TAU #############
                     for j_tau, tau in enumerate(time_lags):
                         # space A: cause(t=0), effect(t=tau-1), ..., mediators(t=tau-1), ... (one block per group)
-                        coords_A = np.concatenate(
-                            [
-                                self._extract_samples(
-                                    t0s,
-                                    np.array([0 if lag is None else tau - lag]),
-                                    variables,
-                                )
-                                for (_, lag), variables in zip(groups_A, variables_A)
-                            ],
-                            axis=1,
-                        )
-                        _, imbs_training[pair][j_tau], w_final, imb = self._train_dii(
+                        blocks_A = [
+                            (variables, [0 if lag is None else tau - lag])
+                            for (_, lag), variables in zip(groups_A, variables_A)
+                        ]
+                        _, imbs, w_final, imb = self._optimize_dii(
+                            t0s,
+                            blocks_A,
+                            (community_effect, tau + shifts_future),
                             bar_label=f"Communities {name_cause}->{name_effect}, tau={tau}",
                             compute_imb_final=compute_imb_final,
-                            data_A=coords_A,
-                            # space B: effect at t=tau, tau-embedding_time, ... (time-delay embeddings)
-                            data_B=self._extract_samples(
-                                t0s,
-                                tau - embedding_time * np.arange(embedding_dim_future),
-                                community_effect,
-                            ),
-                            periods_A=periods_A,
-                            periods_B=periods_B,
                             params_groups=params_groups,
                             **dii_kwargs,
                         )
+                        imbs_training[pair][j_tau] = imbs
                         weights_final[pair][j_tau] = w_final
                         if compute_imb_final:
                             imbs_final[pair][j_tau] = imb
