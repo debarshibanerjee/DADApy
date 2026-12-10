@@ -221,7 +221,7 @@ class CausalGraph:
 
         # standard deviation of each variable along the time series (or over all trajectories and times)
         std = np.std(data.reshape(-1, num_variables), ddof=1, axis=0)
-        if self.standardize is True:
+        if self.standardize:
             # not in place, so that the input array is not modified
             if self.time_series is not None:
                 self.time_series = self.time_series / std
@@ -350,7 +350,8 @@ class CausalGraph:
 
         Args:
             t0s (np.ndarray(int) or int): times t=0 returned by the method '_select_times'.
-            blocks_A (list(tuple)): blocks (variables, time_shifts) of space A.
+            blocks_A (list(tuple)): blocks (variables, time_shifts) of space A; a block (variables, time_shifts,
+                permutation) has its samples reordered by the array of indices 'permutation'.
             block_B (tuple): block (variables, time_shifts) of space B.
             bar_label (str): label on the tqdm training bar.
             compute_imb_final (bool): whether to compute the final DII over the full data set.
@@ -363,8 +364,10 @@ class CausalGraph:
             imb_final (float): final DII over the full data set, None if compute_imb_final is False.
         """
 
-        def extract(variables, time_shifts):
+        def extract(variables, time_shifts, permutation=None):
             samples = self._extract_samples(t0s, np.asarray(time_shifts), variables)
+            if permutation is not None:  # the samples of this block in another order
+                samples = samples[permutation]
             if self.periods is None:
                 return samples, None
             return samples, np.repeat(self.periods[variables], len(time_shifts))
@@ -623,12 +626,13 @@ class CausalGraph:
         conditioning_time="present",
         num_samples=None,
         embedding_dim_present=1,
-        embedding_dim_future=1,
+        embedding_dim_future=None,
         embedding_time=1,
         cause_params_groups=None,
         effect_params_groups=None,
         conditioning_params_groups=None,
         time_lag_max=None,
+        shuffle_cause_seed=None,
         save_weights_train=False,
         num_epochs=200,
         batches_per_epoch=1,
@@ -655,14 +659,17 @@ class CausalGraph:
         contain each variable at times t=0, -embedding_time, ..., and Y(tau) at times t=tau, tau-embedding_time, ...
         (time-delay embeddings); the samples are the same for all the time lags. Since the weights are optimized and
         scored on the same samples, a cause carrying no information yields a small positive gain, which can be
-        estimated by shuffling the cause among the samples; the gain can also be slightly negative.
+        estimated by shuffling the cause among the samples (argument 'shuffle_cause_seed'); the gain can also be
+        slightly negative.
 
         With conditioning variables Z, the conditioning set (Y, Z) replaces Y(0) in both spaces:
             gain = (DII((Y, Z) -> Y(tau)) - DII((X(0), Y, Z) -> Y(tau))) / DII((Y, Z) -> Y(tau)),
         with Y and Z taken at the times set by 'conditioning_time'. With conditioning_time="tau-1" and Z containing all
         the other drivers of Y, for first-order Markov dynamics the conditioning set carries all the information on
         Y(tau) except the one of a direct link X->Y, so that indirect links X->Z->Y yield no gain (as in the
-        refinement step of the method 'find_direct_links_communities'). With conditioning_time="present", the paths
+        refinement step of the method 'find_direct_links_communities'); in this case use embedding_dim_future=1 if
+        embedding_time=1, as otherwise Y(tau-1) belongs both to the conditioning set and to Y(tau). With
+        conditioning_time="present", the paths
         X(0)->Z(t)->Y(tau) with 0<t<tau are not blocked, so indirect links can yield a gain for tau>1; the two choices
         coincide for tau=1.
 
@@ -682,6 +689,10 @@ class CausalGraph:
             conditioning_params_groups (list(int)): same as cause_params_groups, for Z.
             time_lag_max (int): largest time lag for which the samples are selected. Default is None, for which it
                 is the largest of time_lags; set it to compute a subset of the time lags on the same samples.
+            shuffle_cause_seed (int, list(int)): if not None, the samples of X(0) are assigned to the other samples in
+                random order, drawn with numpy.random.default_rng(shuffle_cause_seed) and equal for all the time lags.
+                The time-delay vector of each sample stays whole, and X(0) loses any relation with the other spaces:
+                the result estimates the gain of a cause carrying no information. Default is None (no shuffling).
             save_weights_train (bool): whether to save the weights during the training in the attribute
                 'weights_training_gain', of shape (n_time_lags, 2, num_epochs+1, n_weights). Default is False.
             params_init (np.ndarray(float)): array of shape (n_weights,) containing the initial weights of the joint
@@ -689,8 +700,11 @@ class CausalGraph:
                 is rescaled to unit norm, and the baseline starts from the weights of the effect and conditioning
                 groups; a weight initialized to 0 is never updated. Default is None, for which the weights are all
                 equal.
-            time_lags, num_samples, embedding_dim_present, embedding_dim_future, embedding_time, discard_close_ind:
-                see the method 'optimize_present_to_future'.
+            embedding_dim_future (int): dimension of the time-delay embedding vectors of each variable in the future
+                space Y(tau). Default is None, for which it is set to embedding_dim_present. The baseline depends on
+                it, so Imbalance Gains computed with different values are not directly comparable.
+            time_lags, num_samples, embedding_dim_present, embedding_time, discard_close_ind: see the method
+                'optimize_present_to_future'.
             num_epochs, batches_per_epoch, track_full_loss, num_epochs_average: see the method
                 'optimize_present_to_future'.
             k, lambda_factor, point_adapt_lambda, l1_strength: see the method 'optimize_present_to_future'.
@@ -725,6 +739,8 @@ class CausalGraph:
             )
         if conditioning_time not in ("present", "tau-1"):
             raise ValueError('conditioning_time must be "present" or "tau-1".')
+        if embedding_dim_future is None:
+            embedding_dim_future = embedding_dim_present
         if time_lag_max is None:
             time_lag_max = max(time_lags)
         assert time_lag_max >= max(time_lags), "time_lag_max < max(time_lags)."
@@ -789,10 +805,22 @@ class CausalGraph:
         if save_weights_train:
             weights_training = np.zeros((len(time_lags), 2, num_epochs + 1, n_weights))
 
+        # control: the samples of X(0) in random order, the same for all the time lags
+        permutation = None
+        if shuffle_cause_seed is not None:
+            num_samples_used = (
+                len(t0s)
+                if self.time_series is not None
+                else len(self.time_series_ensemble)
+            )
+            permutation = np.random.default_rng(shuffle_cause_seed).permutation(
+                num_samples_used
+            )
+
         for j_tau, tau in enumerate(time_lags):
             # blocks X(0), Y, Z, with Y and Z at the times set by conditioning_time
             shift_conditioning = tau - 1 if conditioning_time == "tau-1" else 0
-            blocks = [(variables[0], shifts_present)] + [
+            blocks = [(variables[0], shifts_present, permutation)] + [
                 (v, shifts_present + shift_conditioning) for v in variables[1:]
             ]
             for i_space, (label, i_first, groups_A, init, trained) in enumerate(spaces):
@@ -821,6 +849,7 @@ class CausalGraph:
         self.weights_final_gain = weights_final
         self.imbs_training_gain = imbs_training
         self.imbs_final_gain = imbs_final
+        self.weights_training_gain = None  # not left over from a previous call
         axes = ["time lag", "space (baseline, joint)"]
         outputs = {
             "imbalance_gains": (imbalance_gains, ["time lag"]),

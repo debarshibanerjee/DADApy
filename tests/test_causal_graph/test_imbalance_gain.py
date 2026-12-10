@@ -128,3 +128,149 @@ def test_CausalGraph_imbalance_gain_errors():
         g.return_diff_imbalance_gain([0], [3], conditioning_time="past", **kwargs)
     with pytest.raises(AssertionError):
         g.return_diff_imbalance_gain([0], [3], time_lag_max=0, **kwargs)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
+def test_CausalGraph_imbalance_gain_embeddings():
+    """Test the default embedding of the future and the standardization flag given as a NumPy boolean."""
+    from dadapy import CausalGraph  # noqa: E402
+
+    traj = np.load(filename)
+    kwargs = dict(
+        cause_variables=[0],
+        effect_variables=[3],
+        time_lags=[5],
+        num_samples=100,
+        num_epochs=5,
+        k=5,
+        embedding_dim_present=2,
+    )
+
+    def gain(standardize=True, **options):
+        graph = CausalGraph(time_series=traj, standardize=standardize, seed=0)
+        return graph.return_diff_imbalance_gain(**kwargs, **options).imbalance_gains[0]
+
+    # by default, the future of the effect has the embedding dimension of the present
+    default = gain()
+    assert default == gain(embedding_dim_future=2)
+    assert default != gain(embedding_dim_future=1)
+
+    # a NumPy boolean is read as a Python one
+    assert gain(standardize=np.True_) == default
+    with pytest.warns(UserWarning, match="not standardized"):
+        assert gain(standardize=np.False_) != default
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
+def test_CausalGraph_imbalance_gain_shuffled_cause():
+    """Test the control with the cause shuffled among the samples."""
+    from dadapy import CausalGraph  # noqa: E402
+
+    traj = np.load(filename)
+    kwargs = dict(
+        cause_variables=[0, 1, 2],
+        effect_variables=[3, 4, 5],
+        time_lags=[5, 10],
+        num_samples=300,
+        num_epochs=50,
+        k=5,
+        embedding_dim_present=2,
+    )
+
+    def gain(**options):
+        graph = CausalGraph(time_series=traj, seed=0)
+        return graph.return_diff_imbalance_gain(**kwargs, **options)
+
+    results, control = gain(), gain(shuffle_cause_seed=1)
+    # the cause is not part of the baseline, which is unchanged
+    assert np.all(control.imbs_final[:, 0] == results.imbs_final[:, 0])
+    # X -> Y has a positive gain, which the shuffled cause does not reproduce
+    assert np.all(results.imbalance_gains > 0.05)
+    assert np.all(control.imbalance_gains < 0.01)
+
+    # same seed, same control
+    assert np.all(gain(shuffle_cause_seed=1).imbalance_gains == control.imbalance_gains)
+    assert np.any(gain(shuffle_cause_seed=2).imbalance_gains != control.imbalance_gains)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
+def test_CausalGraph_imbalance_gain_spaces():
+    """Test the spaces built by the method against the DiffImbalance class on arrays built here."""
+    from dadapy import CausalGraph, DiffImbalance  # noqa: E402
+
+    # variables 0 and 3 are turned into unwrapped angles (in degrees): mixed periodic and nonperiodic spaces
+    traj = np.load(filename).copy()
+    traj[:, [0, 3]] *= 40
+    periods = np.array([360.0, 0, 0, 360.0, 0, 0])
+    cause, effect = [0, 1], [3, 4]
+    emb_present, emb_future, emb_time, tau = 2, 3, 2, 5
+    options = dict(k=5, num_epochs=10, batches_per_epoch=2)
+
+    def embed(data, variables, shifts):
+        # columns ordered by variable and then by time-delay component; data has shape (n_samples, n_times, D)
+        return np.column_stack([data[:, s, v] for v in variables for s in shifts])
+
+    def expected(data, t0):
+        # baseline Y(0) -> Y(tau) with one weight per variable (trained), and joint space (X(0), Y(0)) -> Y(tau)
+        shifts_present = t0 - emb_time * np.arange(emb_present)
+        shifts_future = t0 + tau - emb_time * np.arange(emb_future)
+        X0, Y0 = embed(data, cause, shifts_present), embed(data, effect, shifts_present)
+        Ytau = embed(data, effect, shifts_future)
+        imbs = []
+        for data_A, periods_A, groups in (
+            (Y0, [360, 360, 0, 0], [2, 2]),
+            (np.hstack([X0, Y0]), [360, 360, 0, 0, 360, 360, 0, 0], [4, 2, 2]),
+        ):
+            dii = DiffImbalance(
+                data_A=data_A,
+                data_B=Ytau,
+                periods_A=periods_A,
+                periods_B=[360, 360, 360, 0, 0, 0],
+                params_groups=groups,
+                seed=1,
+                discard_close_ind=2,
+                **options,
+            )
+            dii.train()
+            imbs.append(float(dii.return_final_dii()))
+        return imbs
+
+    kwargs = dict(
+        cause_variables=cause,
+        effect_variables=effect,
+        time_lags=[tau],
+        embedding_dim_present=emb_present,
+        embedding_dim_future=emb_future,
+        embedding_time=emb_time,
+        effect_params_groups=[2, 2],
+        **options,
+    )
+    # the first sample time leaves room for the longer of the two time-delay embeddings
+    t_first = (emb_future - 1) * emb_time
+
+    # time series: 150 samples every 6 time steps; discard_close_ind is in time steps
+    series = traj[: t_first + 6 * 149 + tau + 1]
+    g = CausalGraph(time_series=series, periods=periods, standardize=False, seed=1)
+    results = g.return_diff_imbalance_gain(
+        num_samples=150, discard_close_ind=12, **kwargs
+    )
+    windows = np.stack(
+        [series[t - t_first : t + tau + 1] for t in t_first + 6 * np.arange(150)]
+    )
+    assert results.imbs_final[0] == pytest.approx(expected(windows, t_first), abs=1e-12)
+
+    # ensemble of trajectories: one sample per trajectory; discard_close_ind is in samples
+    ensemble = traj[:990].reshape(90, 11, 6)
+    g = CausalGraph(
+        time_series_ensemble=ensemble, periods=periods, standardize=False, seed=1
+    )
+    results = g.return_diff_imbalance_gain(discard_close_ind=2, **kwargs)
+    assert results.imbs_final[0] == pytest.approx(
+        expected(ensemble, t_first), abs=1e-12
+    )
+
+    # the weights saved during the training are not left over from a previous call
+    g.return_diff_imbalance_gain(save_weights_train=True, **kwargs)
+    assert g.weights_training_gain.shape == (1, 2, 11, 3)
+    g.return_diff_imbalance_gain(**kwargs)
+    assert g.weights_training_gain is None
