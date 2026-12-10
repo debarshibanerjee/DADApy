@@ -75,7 +75,9 @@ def test_CausalGraph_optimization():
 
 @pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_periods_standardization():
-    """Test that the periods are rescaled together with the variables when these are standardized."""
+    """Test that the periodic variables are not rescaled by the standardization, whatever their wrapping."""
+    import warnings  # noqa: E402
+
     from dadapy import CausalGraph  # noqa: E402
 
     # two coupled phases in degrees (the second follows the first) and a nonperiodic variable
@@ -103,22 +105,45 @@ def test_CausalGraph_periods_standardization():
         num_epochs=10,
         k=5,
     )
-    # variables standardized by the class: the periods must follow
+    # variables standardized by the class: only the nonperiodic one is divided by its standard deviation
     g = CausalGraph(time_series=series, periods=periods, seed=0)
-    assert g.periods == pytest.approx(periods / std)
+    assert g.periods == pytest.approx(periods)
+    assert np.all(g.time_series[:, :2] == series[:, :2])
+    assert g.time_series[:, 2] == pytest.approx(series[:, 2] / std[2])
     weights, imbs, _ = g.optimize_present_to_future(**kwargs)
 
-    # same variables and periods, standardized by hand
-    g_ref = CausalGraph(
-        time_series=series / std, periods=periods / std, standardize=False, seed=0
-    )
+    # same variables, with the nonperiodic one standardized by hand: no warning
+    by_hand = series / np.array([1.0, 1.0, std[2]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        g_ref = CausalGraph(
+            time_series=by_hand, periods=periods, standardize=False, seed=0
+        )
     weights_ref, imbs_ref, _ = g_ref.optimize_present_to_future(**kwargs)
-
     assert weights == pytest.approx(weights_ref, abs=1e-6)
     assert imbs == pytest.approx(imbs_ref, abs=1e-6)
 
-    # the input periods are not modified, and the periods are not rescaled without standardization
+    # same angles wrapped in [-180, 180) instead of [0, 360): same result
+    wrapped = series.copy()
+    wrapped[:, :2] = np.mod(wrapped[:, :2] + 180.0, 360.0) - 180.0
+    assert np.std(wrapped[:, 0], ddof=1) != pytest.approx(std[0], rel=1e-3)
+    g_wrapped = CausalGraph(time_series=wrapped, periods=periods, seed=0)
+    weights_wrapped, imbs_wrapped, _ = g_wrapped.optimize_present_to_future(**kwargs)
+    assert weights_wrapped == pytest.approx(weights, abs=1e-6)
+    assert imbs_wrapped == pytest.approx(imbs, abs=1e-6)
+
+    # ensemble of trajectories: same standardization, over all trajectories and times
+    ensemble = series.reshape(20, 100, 3)
+    g_ensemble = CausalGraph(time_series_ensemble=ensemble, periods=periods, seed=0)
+    assert np.all(g_ensemble.time_series_ensemble[:, :, :2] == ensemble[:, :, :2])
+    assert g_ensemble.time_series_ensemble[:, :, 2] == pytest.approx(
+        ensemble[:, :, 2] / std[2]
+    )
+    assert np.shares_memory(ensemble, series)  # the check below covers both inputs
+
+    # the input arrays are not modified; a nonperiodic variable that is not standardized raises a warning
     assert periods == pytest.approx([360.0, 360.0, 0.0])
-    with pytest.warns(UserWarning):
+    assert series[:, 2] == pytest.approx(by_hand[:, 2] * std[2])
+    with pytest.warns(UserWarning, match="not standardized"):
         g_raw = CausalGraph(time_series=series, periods=periods, standardize=False)
     assert g_raw.periods == pytest.approx(periods)

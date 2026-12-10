@@ -274,3 +274,64 @@ def test_CausalGraph_imbalance_gain_spaces():
     assert g.weights_training_gain.shape == (1, 2, 11, 3)
     g.return_diff_imbalance_gain(**kwargs)
     assert g.weights_training_gain is None
+
+
+@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
+def test_CausalGraph_imbalance_gain_conditioning_time():
+    """Test the times of the conditioning set and the default embedding of the future for each of them."""
+    from dadapy import CausalGraph, DiffImbalance  # noqa: E402
+
+    traj = np.load(filename)
+    cause, effect, conditioning = [0], [3], [1, 2]
+    emb_present, emb_time, tau = 2, 2, 7
+    options = dict(k=5, num_epochs=10)
+
+    def embed(variables, times, emb_dim):
+        # columns ordered by variable and then by time-delay component
+        return np.column_stack(
+            [traj[times - emb_time * i, v] for v in variables for i in range(emb_dim)]
+        )
+
+    def compare(conditioning_time, emb_future, emb_future_used):
+        # 150 samples every 6 time steps, the first one after the longer of the two time-delay embeddings
+        t_first = (max(emb_present, emb_future_used) - 1) * emb_time
+        t0s = t_first + 6 * np.arange(150)
+        g = CausalGraph(
+            time_series=traj[: t0s[-1] + tau + 1], standardize=False, seed=1
+        )
+        results = g.return_diff_imbalance_gain(
+            cause_variables=cause,
+            effect_variables=effect,
+            conditioning_variables=conditioning,
+            conditioning_time=conditioning_time,
+            time_lags=[tau],
+            num_samples=150,
+            embedding_dim_present=emb_present,
+            embedding_dim_future=emb_future,
+            embedding_time=emb_time,
+            **options,
+        )
+        # baseline (Y, Z) -> Y(tau) and joint space (X(0), Y, Z) -> Y(tau), with Y and Z at t=0 or at t=tau-1
+        t_conditioning = t0s + (tau - 1 if conditioning_time == "tau-1" else 0)
+        X0 = embed(cause, t0s, emb_present)
+        YZ = embed(effect + conditioning, t_conditioning, emb_present)
+        Ytau = embed(effect, t0s + tau, emb_future_used)
+        imbs = []
+        for data_A, groups in ((YZ, [2, 4]), (np.hstack([X0, YZ]), [2, 2, 4])):
+            dii = DiffImbalance(
+                data_A=data_A, data_B=Ytau, params_groups=groups, seed=1, **options
+            )
+            dii.train()
+            imbs.append(float(dii.return_final_dii()))
+        assert results.imbs_final[0] == pytest.approx(imbs, abs=1e-12)
+        return imbs
+
+    # by default Y(tau) is embedded as the present with "present", and is not embedded with "tau-1"
+    imbs_present = compare("present", None, emb_present)
+    imbs_tau_minus_1 = compare("tau-1", None, 1)
+    # an embedding of the future given explicitly is used with both conditioning times
+    assert compare("present", 3, 3)[0] != pytest.approx(imbs_present[0])
+    assert compare("tau-1", 3, 3)[0] != pytest.approx(imbs_tau_minus_1[0])
+    assert compare("tau-1", emb_present, emb_present)[0] != pytest.approx(
+        imbs_tau_minus_1[0]
+    )

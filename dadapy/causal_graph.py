@@ -149,10 +149,11 @@ class CausalGraph:
         periods (np.ndarray(float)): array of shape (D,) containing the periods of the dynamical variables,
             in the units of the input time series. The default is None, which means that the variables are
             treated as nonperiodic. If not all variables are periodic, the entries of the nonperiodic ones
-            should be set to 0. If standardize is True, the periods are divided by the standard deviations
-            together with the variables.
-        standardize (bool): whether to standardize each of the D variables, dividing by its standard
+            should be set to 0.
+        standardize (bool): whether to standardize each of the nonperiodic variables, dividing by its standard
             deviation along the trajectory (or over all trajectories and times, for time_series_ensemble).
+            The periodic variables are not rescaled, since the standard deviation of an angle depends on how its
+            values are wrapped: provide them in units comparable to the standardized variables (e.g. radians).
             Default is True.
         seed (int): seed of JAX random generator.
     """
@@ -221,20 +222,20 @@ class CausalGraph:
 
         # standard deviation of each variable along the time series (or over all trajectories and times)
         std = np.std(data.reshape(-1, num_variables), ddof=1, axis=0)
+        # the periodic variables are not rescaled: the standard deviation of an angle depends on how it is wrapped
+        if periods is not None:
+            std[periods > 0] = 1
         if self.standardize:
             # not in place, so that the input array is not modified
             if self.time_series is not None:
                 self.time_series = self.time_series / std
             else:
                 self.time_series_ensemble = self.time_series_ensemble / std
-            # the periods are rescaled together with the variables
-            if periods is not None:
-                periods = periods / std
         elif not np.allclose(
             std, 1, rtol=1e-2
         ):  # tolerance: e.g. data standardized with ddof=0
             warnings.warn(
-                f"The {num_variables} variables of the input time series are not standardized.",
+                "The nonperiodic variables of the input time series are not standardized.",
                 stacklevel=2,
             )
         return num_variables, periods
@@ -667,11 +668,14 @@ class CausalGraph:
         with Y and Z taken at the times set by 'conditioning_time'. With conditioning_time="tau-1" and Z containing all
         the other drivers of Y, for first-order Markov dynamics the conditioning set carries all the information on
         Y(tau) except the one of a direct link X->Y, so that indirect links X->Z->Y yield no gain (as in the
-        refinement step of the method 'find_direct_links_communities'); in this case use embedding_dim_future=1 if
-        embedding_time=1, as otherwise Y(tau-1) belongs both to the conditioning set and to Y(tau). With
-        conditioning_time="present", the paths
-        X(0)->Z(t)->Y(tau) with 0<t<tau are not blocked, so indirect links can yield a gain for tau>1; the two choices
-        coincide for tau=1.
+        refinement step of the method 'find_direct_links_communities'). This is guaranteed if Y(tau) is not embedded
+        (embedding_dim_future=1, the default in this case). The indirect links to another time-delay component of
+        Y(tau) are blocked only if the conditioning set contains the time one step before it, which requires
+        embedding_dim_future <= embedding_dim_present: with a longer embedding of the future, indirect links can
+        yield a gain. For embedding_time=1 the components Y(tau-1), ... of an embedded Y(tau) also belong to the
+        conditioning set. With conditioning_time="present", the paths X(0)->Z(t)->Y(tau) with 0<t<tau are not
+        blocked, so indirect links can yield a gain for tau>1; the two choices coincide for tau=1 (with the same
+        embedding_dim_future).
 
         Args:
             cause_variables (list(int), np.ndarray(int)): indices of the variables of the putative cause X.
@@ -701,8 +705,9 @@ class CausalGraph:
                 groups; a weight initialized to 0 is never updated. Default is None, for which the weights are all
                 equal.
             embedding_dim_future (int): dimension of the time-delay embedding vectors of each variable in the future
-                space Y(tau). Default is None, for which it is set to embedding_dim_present. The baseline depends on
-                it, so Imbalance Gains computed with different values are not directly comparable.
+                space Y(tau). Default is None, for which it is set to embedding_dim_present, or to 1 with
+                conditioning_time="tau-1". The baseline depends on it, so Imbalance Gains computed with different
+                values are not directly comparable.
             time_lags, num_samples, embedding_dim_present, embedding_time, discard_close_ind: see the method
                 'optimize_present_to_future'.
             num_epochs, batches_per_epoch, track_full_loss, num_epochs_average: see the method
@@ -740,7 +745,10 @@ class CausalGraph:
         if conditioning_time not in ("present", "tau-1"):
             raise ValueError('conditioning_time must be "present" or "tau-1".')
         if embedding_dim_future is None:
-            embedding_dim_future = embedding_dim_present
+            # Y(tau) alone if the conditioning set is at tau-1, otherwise embedded as the present
+            embedding_dim_future = (
+                1 if conditioning_time == "tau-1" else embedding_dim_present
+            )
         if time_lag_max is None:
             time_lag_max = max(time_lags)
         assert time_lag_max >= max(time_lags), "time_lag_max < max(time_lags)."
