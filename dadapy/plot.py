@@ -15,6 +15,8 @@
 
 """This module contains some essential plotting functions."""
 
+import inspect
+
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sp
@@ -95,7 +97,13 @@ def plot_MDS(Data, cmap="viridis", savefig=""):
     Fmax = max(Data.log_den)
     Rho_bord_m = np.copy(Data.log_den_bord)
     d_dis = np.zeros((Data.N_clusters, Data.N_clusters), dtype=float)
-    model = manifold.MDS(n_components=2, n_jobs=None, dissimilarity="precomputed")
+    # scikit-learn 1.8 renamed the argument for a precomputed dissimilarity matrix ('dissimilarity', removed in
+    # 1.10, became 'metric'; before 1.8 'metric' was the flag of metric MDS, now 'metric_mds')
+    if "metric_mds" in inspect.signature(manifold.MDS).parameters:
+        precomputed = {"metric": "precomputed"}
+    else:
+        precomputed = {"dissimilarity": "precomputed"}
+    model = manifold.MDS(n_components=2, n_jobs=None, **precomputed)
     for i in range(Data.N_clusters):
         for j in range(Data.N_clusters):
             d_dis[i][j] = Fmax - Rho_bord_m[i][j]
