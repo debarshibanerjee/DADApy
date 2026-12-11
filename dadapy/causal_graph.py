@@ -539,7 +539,7 @@ class CausalGraph:
         weights_final = np.zeros(
             (len(target_variables), len(time_lags)) + weights_shape
         )
-        if save_weights_train is True:
+        if save_weights_train:
             weights_training = np.zeros(
                 (len(target_variables), len(time_lags), num_epochs + 1) + weights_shape
             )
@@ -580,13 +580,14 @@ class CausalGraph:
                 weights_final[i_var, j_tau] = w_final.reshape(weights_shape)
                 if compute_imb_final:
                     imbs_final[i_var, j_tau] = imb
-                if save_weights_train is True:
+                if save_weights_train:
                     weights_training[i_var, j_tau] = w_train.reshape(
                         (num_epochs + 1,) + weights_shape
                     )
 
         self.weights_final = weights_final
         self.imbs_training = imbs_training
+        self.weights_training = None  # not left over from a previous call
         if save_weights_train:
             self.weights_training = weights_training
         self.imbs_final = imbs_final
