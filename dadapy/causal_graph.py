@@ -263,6 +263,7 @@ class CausalGraph:
         self,
         num_samples,
         time_lags,
+        time_lag_max,
         embedding_dim_present,
         embedding_dim_future,
         embedding_time,
@@ -279,8 +280,8 @@ class CausalGraph:
             num_samples (int): number of times selected along the time series; if None, all the available times
                 are used. Ignored if the data are provided through 'time_series_ensemble', where the samples are the
                 N_trajs trajectories.
-            time_lags, embedding_dim_present, embedding_dim_future, embedding_time, discard_close_ind: see the
-                method 'optimize_present_to_future'.
+            time_lags, time_lag_max, embedding_dim_present, embedding_dim_future, embedding_time, discard_close_ind:
+                see the method 'optimize_present_to_future'.
 
         Returns:
             t0s (np.ndarray(int) or int): array of shape (num_samples,) containing the times selected along
@@ -289,14 +290,17 @@ class CausalGraph:
             discard_close_samples (int): discard_close_ind converted into a distance between sample indices,
                 as required by the DiffImbalance class (unchanged for 'time_series_ensemble').
         """
+        if time_lag_max is None:
+            time_lag_max = max(time_lags)
+        assert time_lag_max >= max(time_lags), "time_lag_max < max(time_lags)."
         t_first = (
             max(embedding_dim_present, embedding_dim_future) - 1
         ) * embedding_time
         if self.time_series is not None:
             n_times = self.time_series.shape[0]
             t_last = (
-                n_times - max(time_lags) - 1
-            )  # last time t=0 for which t=max(time_lags) is available
+                n_times - time_lag_max - 1
+            )  # last time t=0 for which t=time_lag_max is available
             if num_samples is None:
                 num_samples = t_last - t_first + 1
                 warnings.warn(
@@ -306,7 +310,7 @@ class CausalGraph:
                 )
             assert 2 <= num_samples <= t_last - t_first + 1, (
                 f"Cannot extract {num_samples} samples from a time series of length {n_times}, with maximum "
-                + f"time lag {max(time_lags)} and {t_first} initial times reserved for the time-delay "
+                + f"time lag {time_lag_max} and {t_first} initial times reserved for the time-delay "
                 + f"embeddings. Choose a value of num_samples between 2 and {t_last - t_first + 1}."
             )
             step = (t_last - t_first) // (num_samples - 1)
@@ -315,7 +319,7 @@ class CausalGraph:
                 print(
                     f"The {num_samples} samples are taken every {step} time steps, at t={t0s[0]}, {t0s[1]}, ..., "
                     + f"{t0s[-1]}; the possible times range from t={t_first} to t={t_last} "
-                    + f"(N_times - max(time_lags) - 1), so the last {t_last - t0s[-1]} are not used."
+                    + f"(N_times - {time_lag_max} - 1), so the last {t_last - t0s[-1]} are not used."
                 )
             # samples m positions apart are m * step time steps apart
             return t0s, discard_close_ind // step
@@ -326,9 +330,9 @@ class CausalGraph:
                 stacklevel=3,
             )
         n_times = self.time_series_ensemble.shape[1]
-        assert t_first + max(time_lags) < n_times, (
+        assert t_first + time_lag_max < n_times, (
             f"The trajectories in 'time_series_ensemble' have {n_times} times, while the maximum time lag "
-            + f"({max(time_lags)}) and the time-delay embeddings require at least {t_first + max(time_lags) + 1}."
+            + f"({time_lag_max}) and the time-delay embeddings require at least {t_first + time_lag_max + 1}."
         )
         return t_first, discard_close_ind
 
@@ -410,6 +414,7 @@ class CausalGraph:
         self,
         time_lags,
         num_samples=None,
+        time_lag_max=None,
         embedding_dim_present=1,
         embedding_dim_future=1,
         embedding_time=1,
@@ -443,6 +448,9 @@ class CausalGraph:
                 interpreted as independent initial conditions of the same dynamical process. Default is None, for
                 which all the available times are used (with a warning). Ignored if the data are provided through
                 'time_series_ensemble'.
+            time_lag_max (int): largest time lag considered when selecting the samples, which depend on it. Meant for
+                time lags computed in separate runs (e.g. parallel jobs), which use the same samples if they have the
+                same time_lag_max. Default is None, for which it is max(time_lags).
             embedding_dim_present (int): dimension of the time-delay embedding vectors built in the present
                 space (t=0, t=-1, ...). Default is 1, which means the time-delay embeddings are not employed.
             embedding_dim_future (int): dimension of the time-delay embedding vectors built in the space of
@@ -525,6 +533,7 @@ class CausalGraph:
         t0s, discard_close_samples = self._select_times(
             num_samples,
             time_lags,
+            time_lag_max,
             embedding_dim_present,
             embedding_dim_future,
             embedding_time,
@@ -647,13 +656,13 @@ class CausalGraph:
         conditioning_variables=None,
         conditioning_time="present",
         num_samples=None,
+        time_lag_max=None,
         embedding_dim_present=1,
         embedding_dim_future=1,
         embedding_time=1,
         cause_params_groups=None,
         effect_params_groups=None,
         conditioning_params_groups=None,
-        time_lag_max=None,
         shuffle_cause_seed=None,
         save_weights_train=False,
         num_epochs=200,
@@ -703,8 +712,6 @@ class CausalGraph:
                 which all the columns of X(0) share a single weight.
             effect_params_groups (list(int)): same as cause_params_groups, for Y in the conditioning set.
             conditioning_params_groups (list(int)): same as cause_params_groups, for Z.
-            time_lag_max (int): largest time lag for which the samples are selected. Default is None, for which it
-                is the largest of time_lags; set it to compute a subset of the time lags on the same samples.
             shuffle_cause_seed (int, list(int)): if not None, the samples of X(0) are assigned to the other samples in
                 random order, drawn with numpy.random.default_rng(shuffle_cause_seed) and equal for all the time lags.
                 The time-delay vector of each sample stays whole, and X(0) loses any relation with the other spaces:
@@ -718,8 +725,8 @@ class CausalGraph:
                 equal.
             embedding_dim_future (int): dimension of the time-delay embedding vectors of each variable in the future
                 space Y(tau). Default is 1.
-            time_lags, num_samples, embedding_dim_present, embedding_time, discard_close_ind: see the method
-                'optimize_present_to_future'.
+            time_lags, num_samples, time_lag_max, embedding_dim_present, embedding_time, discard_close_ind: see the
+                method 'optimize_present_to_future'.
             num_epochs, batches_per_epoch, track_full_loss, num_epochs_average: see the method
                 'optimize_present_to_future'.
             k, lambda_factor, point_adapt_lambda, l1_strength: see the method 'optimize_present_to_future'.
@@ -754,12 +761,10 @@ class CausalGraph:
             )
         if conditioning_time not in ("present", "tau-1"):
             raise ValueError('conditioning_time must be "present" or "tau-1".')
-        if time_lag_max is None:
-            time_lag_max = max(time_lags)
-        assert time_lag_max >= max(time_lags), "time_lag_max < max(time_lags)."
         t0s, discard_close_samples = self._select_times(
             num_samples,
-            [time_lag_max],
+            time_lags,
+            time_lag_max,
             embedding_dim_present,
             embedding_dim_future,
             embedding_time,
@@ -1141,6 +1146,7 @@ class CausalGraph:
         community_dictionary,
         time_lags,
         num_samples=None,
+        time_lag_max=None,
         embedding_dim_present=1,
         embedding_dim_future=1,
         embedding_time=1,
@@ -1176,8 +1182,8 @@ class CausalGraph:
                 the indices of the variables in each community as values.
             embedding_dim_present (int): number E of times t=tau-1, tau-1-embedding_time, ... at which the effect
                 and the mediator communities are included in the input space. Default is 1.
-            time_lags, num_samples, embedding_dim_future, embedding_time, discard_close_ind: see the method
-                'optimize_present_to_future'.
+            time_lags, num_samples, time_lag_max, embedding_dim_future, embedding_time, discard_close_ind: see the
+                method 'optimize_present_to_future'.
             num_epochs, batches_per_epoch, track_full_loss, num_epochs_average, compute_imb_final: see the method
                 'optimize_present_to_future'.
             k, lambda_factor, point_adapt_lambda, l1_strength: see the method 'optimize_present_to_future'.
@@ -1216,6 +1222,7 @@ class CausalGraph:
         t0s, discard_close_samples = self._select_times(
             num_samples,
             time_lags,
+            time_lag_max,
             embedding_dim_present,
             embedding_dim_future,
             embedding_time,
