@@ -16,7 +16,6 @@
 """Module for testing greedy feature selection methods of the DiffImbalance class."""
 
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -26,7 +25,6 @@ config.update("jax_platform_name", "cpu")
 filename = os.path.join(os.path.split(__file__)[0], "../3d_gauss_small_z_var.npy")
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_forward_greedy():
     """Test forward greedy feature selection function.
 
@@ -90,7 +88,6 @@ def test_DiffImbalance_forward_greedy():
     ), f"Final feature set should include all 3 features, got {feature_sets[2]}"
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_backward_greedy():
     """Test backward greedy feature selection function.
 
@@ -162,7 +159,6 @@ def test_DiffImbalance_backward_greedy():
     ), f"Final feature set should have 1 feature, got {feature_sets[-1]}"
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_greedy_symmetry_5d_gaussian():
     """Test that forward and backward greedy selection are symmetric.
 
@@ -268,7 +264,6 @@ def test_DiffImbalance_greedy_symmetry_5d_gaussian():
     ), f"Feature 3 should have the highest weight, got feature {max_weight_feature_bw}"
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_greedy_random_initialization():
     """Test greedy feature selection with random initialization parameters.
 

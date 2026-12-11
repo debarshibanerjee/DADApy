@@ -1175,7 +1175,8 @@ class CausalGraph:
 
         Args:
             adj_matrix (np.ndarray(float)): binary matrix of shape (D,D) defining the links of a directed
-                graph with D nodes.
+                graph with D nodes. A pair of communities (cause, effect) is tested only if adj_matrix links a
+                variable of the cause to a variable of the effect; if None, all the pairs are tested.
             community_graph (networkx.DiGraph): output of method 'community_graph_visualization', with option
                 type="community".
             community_dictionary (dict): dictionary with pairs (comm_id, level) as keys, and lists containing

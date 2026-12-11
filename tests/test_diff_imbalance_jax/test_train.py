@@ -16,7 +16,6 @@
 """Module for testing methods of the DiffImbalance class."""
 
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -26,7 +25,6 @@ config.update("jax_platforms", "cpu")
 filename = os.path.join(os.path.split(__file__)[0], "../3d_gauss_small_z_var.npy")
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_train1():
     """Test DII train function."""
     from dadapy import DiffImbalance  # noqa: E402
@@ -70,7 +68,6 @@ def test_DiffImbalance_train1():
     assert imb_final == pytest.approx(expected_imb_final, abs=0.001)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_train2():
     """Test DII train function."""
     from dadapy import DiffImbalance  # noqa: E402
@@ -115,7 +112,6 @@ def test_DiffImbalance_train2():
     assert imb_final == pytest.approx(expected_imb_final, abs=0.001)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_train3():
     """Test DII train function."""
     from dadapy import DiffImbalance  # noqa: E402
@@ -159,7 +155,6 @@ def test_DiffImbalance_train3():
     assert imb_final == pytest.approx(expected_imb_final, abs=0.001)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_train4():
     """Test DII train function."""
     from dadapy import DiffImbalance  # noqa: E402
@@ -204,7 +199,6 @@ def test_DiffImbalance_train4():
     assert imb_final == pytest.approx(expected_imb_final, abs=0.001)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_train5():
     """Test DII train function."""
     from dadapy import DiffImbalance  # noqa: E402
@@ -251,7 +245,6 @@ def test_DiffImbalance_train5():
     assert imb_final == pytest.approx(expected_imb_final, abs=0.001)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_DiffImbalance_train6():
     """Test DII train function."""
     from dadapy import DiffImbalance  # noqa: E402

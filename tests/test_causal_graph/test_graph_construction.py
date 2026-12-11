@@ -16,7 +16,6 @@
 """Module for testing methods of the CausalGraph class."""
 
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -26,7 +25,6 @@ config.update("jax_platform_name", "cpu")
 filename = os.path.join(os.path.split(__file__)[0], "../rosslers_xtoy_trajectory.npy")
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_optimization():
     """Test CausalGraph optimization function."""
     from dadapy import CausalGraph  # noqa: E402
@@ -73,7 +71,6 @@ def test_CausalGraph_optimization():
     assert imbs_training[:, 0, -1] == pytest.approx(expected_imbs_last_epoch, abs=0.01)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_periods_standardization():
     """Test that the periodic variables are not rescaled by the standardization, whatever their wrapping."""
     import warnings  # noqa: E402
@@ -150,3 +147,73 @@ def test_CausalGraph_periods_standardization():
     with pytest.warns(UserWarning, match="not standardized"):
         g_raw = CausalGraph(time_series=series, periods=periods, standardize=False)
     assert g_raw.periods == pytest.approx(periods)
+
+
+@pytest.mark.filterwarnings("ignore:FigureCanvasAgg is non-interactive")
+def test_CausalGraph_graph_pipeline():
+    """Test the adjacency matrix, the communities and the (refined) community graph against the true links."""
+    import matplotlib.pyplot as plt  # noqa: E402
+
+    from dadapy import CausalGraph  # noqa: E402
+
+    plt.switch_backend("Agg")  # the graphs are drawn, but not shown
+
+    # deterministic dynamics: Ikeda map x0 <-> x1 (community A), driving x0 -> x2 (B), x2 -> x3 (C), and
+    # x2 -> x4 together with a direct link x0 -> x4 (D)
+    series = np.zeros((3100, 5))
+    series[0, :2] = np.random.default_rng(0).uniform(-0.1, 0.1, 2)
+    for t in range(1, len(series)):
+        x0, x1, x2, x3, x4 = series[t - 1]
+        phase = 0.4 - 6 / (1 + x0**2 + x1**2)
+        series[t] = [
+            1 + 0.9 * (x0 * np.cos(phase) - x1 * np.sin(phase)),
+            0.9 * (x0 * np.sin(phase) + x1 * np.cos(phase)),
+            0.5 * x2 + np.sin(2 * x0),
+            0.5 * x3 + np.sin(2 * x2),
+            0.3 * x4 + x2 + np.sin(2 * x0),
+        ]
+    g = CausalGraph(time_series=series[100:], seed=0)  # transient discarded
+    options = dict(num_samples=300, num_epochs=200, learning_rate=0.05, k=5)
+
+    # links X_i(0) -> X_j(1), adj[i, j] = 1
+    weights = g.optimize_present_to_future(time_lags=[1], **options).weights_final
+    adj = g.compute_adj_matrix(weights, threshold=0.1)
+    assert np.all(
+        adj
+        == [
+            [1, 1, 1, 0, 1],
+            [1, 1, 0, 0, 0],
+            [0, 0, 1, 1, 1],
+            [0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 1],
+        ]
+    )
+
+    # communities A = {x0, x1} (level 0), B = {x2} (level 1), C = {x3} and D = {x4} (level 2); in the community
+    # graph, A -> D is removed, as explained by A -> B -> D
+    communities = g.find_communities(adj)
+    assert communities == {(0, 0): [0, 1], (1, 1): [2], (2, 2): [3], (3, 2): [4]}
+    graph = g.community_graph_visualization(communities, adj)
+    assert set(graph.edges) == {("A", "B"), ("B", "C"), ("B", "D")}
+
+    # refinement at tau=2: A -> C is not tested, as it has no link in adj...
+    refine = g.find_direct_links_communities(
+        adj, graph, communities, time_lags=[2], **options
+    )
+    assert list(refine.weights_final) == [("A", "D")]
+    names, times = refine.communities_and_lags["A", "D"]
+    assert list(names) == ["A", "D", "B"]
+    assert list(times) == ["t=0", "t=tau-1", "t=tau-1"]
+    # ...unless no adjacency matrix is given; then A -> D is found to be direct, and A -> C indirect
+    refine = g.find_direct_links_communities(
+        None, graph, communities, time_lags=[2], **options
+    )
+    refined_graph = g.community_graph_visualization(
+        communities,
+        adj,
+        weights_refine=refine.weights_final,
+        communities_and_lags=refine.communities_and_lags,
+        threshold_refine=0.1,
+    )
+    assert set(refined_graph.edges) == {("A", "B"), ("B", "C"), ("B", "D"), ("A", "D")}
+    plt.close("all")

@@ -16,7 +16,6 @@
 """Module for testing the Imbalance Gain computed by the CausalGraph class."""
 
 import os
-import sys
 
 import numpy as np
 import pytest
@@ -27,7 +26,6 @@ config.update("jax_platform_name", "cpu")
 filename = os.path.join(os.path.split(__file__)[0], "../rosslers_xtoy_trajectory.npy")
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain():
     """Test the Imbalance Gain between two Rossler systems, and the format of the outputs."""
     from dadapy import CausalGraph  # noqa: E402
@@ -72,7 +70,6 @@ def test_CausalGraph_imbalance_gain():
     )
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_samples():
     """Test the untrained baseline and the selection of the samples."""
     from dadapy import CausalGraph  # noqa: E402
@@ -97,7 +94,6 @@ def test_CausalGraph_imbalance_gain_samples():
     assert subset.imbalance_gains[0] == single.imbalance_gains[0]
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_errors():
     """Test the checks on the arguments of the Imbalance Gain."""
     from dadapy import CausalGraph  # noqa: E402
@@ -114,7 +110,6 @@ def test_CausalGraph_imbalance_gain_errors():
         g.return_diff_imbalance_gain([0], [3], time_lag_max=0, **kwargs)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_shuffled_cause():
     """Test the control with the cause shuffled among the samples."""
     from dadapy import CausalGraph  # noqa: E402
@@ -146,7 +141,6 @@ def test_CausalGraph_imbalance_gain_shuffled_cause():
     assert np.any(gain(shuffle_cause_seed=2).imbalance_gains != control.imbalance_gains)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_spaces():
     """Test the spaces built by the method against the DiffImbalance class on arrays built here."""
     from dadapy import CausalGraph, DiffImbalance  # noqa: E402
@@ -230,7 +224,6 @@ def test_CausalGraph_imbalance_gain_spaces():
     assert g.weights_training_gain is None
 
 
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_conditioning_time():
     """Test the times of the conditioning set, with the future of the effect not embedded (default)."""
     from dadapy import CausalGraph, DiffImbalance  # noqa: E402
