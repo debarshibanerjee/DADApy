@@ -110,6 +110,9 @@ def test_CausalGraph_periods_standardization():
     assert g.periods == pytest.approx(periods)
     assert np.all(g.time_series[:, :2] == series[:, :2])
     assert g.time_series[:, 2] == pytest.approx(series[:, 2] / std[2])
+    # a NumPy boolean is read as a Python one
+    g_numpy = CausalGraph(time_series=series, periods=periods, standardize=np.True_)
+    assert np.all(g_numpy.time_series == g.time_series)
     weights, imbs, _ = g.optimize_present_to_future(**kwargs)
 
     # same variables, with the nonperiodic one standardized by hand: no warning

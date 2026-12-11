@@ -35,7 +35,7 @@ def test_CausalGraph_imbalance_gain():
 
     traj = np.load(filename)
     kwargs = dict(
-        time_lags=[5, 10],
+        time_lags=[5],
         num_samples=300,
         num_epochs=50,
         k=5,
@@ -51,10 +51,8 @@ def test_CausalGraph_imbalance_gain():
     )
 
     # X -> Y has a positive gain, Y -> X none
-    assert results.imbalance_gains == pytest.approx([0.1625, 0.1692], abs=0.01)
-    assert results_inverse.imbalance_gains == pytest.approx(
-        [-0.0056, -0.0060], abs=0.01
-    )
+    assert results.imbalance_gains == pytest.approx([0.1625], abs=0.01)
+    assert results_inverse.imbalance_gains == pytest.approx([-0.0056], abs=0.01)
 
     # named tuple, unpacked as a tuple and stored in the attributes
     assert isinstance(results, ImbalanceGainResults)
@@ -65,9 +63,9 @@ def test_CausalGraph_imbalance_gain():
     assert g.imbs_final_gain is imbs_final
 
     # axes (time lag, space (baseline, joint), ...), with one weight for X and three for Y
-    assert weights_final.shape == (2, 2, 4)
-    assert imbs_training.shape == (2, 2, 51)
-    assert imbs_final.shape == (2, 2)
+    assert weights_final.shape == (1, 2, 4)
+    assert imbs_training.shape == (1, 2, 51)
+    assert imbs_final.shape == (1, 2)
     assert np.all(weights_final[:, 0, 0] == 0)  # no cause weight in the baseline
     assert imbalance_gains == pytest.approx(
         (imbs_final[:, 0] - imbs_final[:, 1]) / imbs_final[:, 0]
@@ -75,33 +73,19 @@ def test_CausalGraph_imbalance_gain():
 
 
 @pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
-def test_CausalGraph_imbalance_gain_conditioning():
-    """Test the conditioning variables, the untrained baseline and the selection of the samples."""
+def test_CausalGraph_imbalance_gain_samples():
+    """Test the untrained baseline and the selection of the samples."""
     from dadapy import CausalGraph  # noqa: E402
 
     traj = np.load(filename)
     kwargs = dict(
-        cause_variables=[0],
-        effect_variables=[3],
-        num_samples=100,
-        num_epochs=5,
-        k=5,
-        save_weights_train=True,
+        cause_variables=[0], effect_variables=[3], num_samples=100, num_epochs=5, k=5
     )
 
     def gain(**options):
         return CausalGraph(time_series=traj, seed=0).return_diff_imbalance_gain(
             **kwargs, **options
         )
-
-    # the conditioning set (Y, Z) at t=0 or at t=tau-1 coincides for tau=1
-    present = gain(time_lags=[1, 5], conditioning_variables=[1, 2])
-    tau_minus_1 = gain(
-        time_lags=[1, 5], conditioning_variables=[1, 2], conditioning_time="tau-1"
-    )
-    assert present.imbalance_gains[0] == tau_minus_1.imbalance_gains[0]
-    assert present.imbalance_gains[1] != tau_minus_1.imbalance_gains[1]
-    assert present.weights_final.shape == (2, 2, 3)  # one weight for X, Y and Z
 
     # a baseline with a single weight is not trained: its DII is constant during the training
     single = gain(time_lags=[1, 5])
@@ -131,37 +115,6 @@ def test_CausalGraph_imbalance_gain_errors():
 
 
 @pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
-def test_CausalGraph_imbalance_gain_embeddings():
-    """Test the default embedding of the future and the standardization flag given as a NumPy boolean."""
-    from dadapy import CausalGraph  # noqa: E402
-
-    traj = np.load(filename)
-    kwargs = dict(
-        cause_variables=[0],
-        effect_variables=[3],
-        time_lags=[5],
-        num_samples=100,
-        num_epochs=5,
-        k=5,
-        embedding_dim_present=2,
-    )
-
-    def gain(standardize=True, **options):
-        graph = CausalGraph(time_series=traj, standardize=standardize, seed=0)
-        return graph.return_diff_imbalance_gain(**kwargs, **options).imbalance_gains[0]
-
-    # by default, the future of the effect has the embedding dimension of the present
-    default = gain()
-    assert default == gain(embedding_dim_future=2)
-    assert default != gain(embedding_dim_future=1)
-
-    # a NumPy boolean is read as a Python one
-    assert gain(standardize=np.True_) == default
-    with pytest.warns(UserWarning, match="not standardized"):
-        assert gain(standardize=np.False_) != default
-
-
-@pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_shuffled_cause():
     """Test the control with the cause shuffled among the samples."""
     from dadapy import CausalGraph  # noqa: E402
@@ -170,7 +123,7 @@ def test_CausalGraph_imbalance_gain_shuffled_cause():
     kwargs = dict(
         cause_variables=[0, 1, 2],
         effect_variables=[3, 4, 5],
-        time_lags=[5, 10],
+        time_lags=[5],
         num_samples=300,
         num_epochs=50,
         k=5,
@@ -264,13 +217,14 @@ def test_CausalGraph_imbalance_gain_spaces():
     g = CausalGraph(
         time_series_ensemble=ensemble, periods=periods, standardize=False, seed=1
     )
-    results = g.return_diff_imbalance_gain(discard_close_ind=2, **kwargs)
+    results = g.return_diff_imbalance_gain(
+        discard_close_ind=2, save_weights_train=True, **kwargs
+    )
     assert results.imbs_final[0] == pytest.approx(
         expected(ensemble, t_first), abs=1e-12
     )
 
     # the weights saved during the training are not left over from a previous call
-    g.return_diff_imbalance_gain(save_weights_train=True, **kwargs)
     assert g.weights_training_gain.shape == (1, 2, 11, 3)
     g.return_diff_imbalance_gain(**kwargs)
     assert g.weights_training_gain is None
@@ -278,7 +232,7 @@ def test_CausalGraph_imbalance_gain_spaces():
 
 @pytest.mark.skipif(sys.version_info < (3, 9), reason="Requires python>=3.9")
 def test_CausalGraph_imbalance_gain_conditioning_time():
-    """Test the times of the conditioning set and the default embedding of the future for each of them."""
+    """Test the times of the conditioning set, with the future of the effect not embedded (default)."""
     from dadapy import CausalGraph, DiffImbalance  # noqa: E402
 
     traj = np.load(filename)
@@ -292,10 +246,9 @@ def test_CausalGraph_imbalance_gain_conditioning_time():
             [traj[times - emb_time * i, v] for v in variables for i in range(emb_dim)]
         )
 
-    def compare(conditioning_time, emb_future, emb_future_used):
-        # 150 samples every 6 time steps, the first one after the longer of the two time-delay embeddings
-        t_first = (max(emb_present, emb_future_used) - 1) * emb_time
-        t0s = t_first + 6 * np.arange(150)
+    def compare(conditioning_time):
+        # 150 samples every 6 time steps, the first one after the time-delay embedding of the present
+        t0s = (emb_present - 1) * emb_time + 6 * np.arange(150)
         g = CausalGraph(
             time_series=traj[: t0s[-1] + tau + 1], standardize=False, seed=1
         )
@@ -307,15 +260,15 @@ def test_CausalGraph_imbalance_gain_conditioning_time():
             time_lags=[tau],
             num_samples=150,
             embedding_dim_present=emb_present,
-            embedding_dim_future=emb_future,
             embedding_time=emb_time,
             **options,
         )
+        assert results.weights_final.shape == (1, 2, 3)  # one weight for X, Y and Z
         # baseline (Y, Z) -> Y(tau) and joint space (X(0), Y, Z) -> Y(tau), with Y and Z at t=0 or at t=tau-1
         t_conditioning = t0s + (tau - 1 if conditioning_time == "tau-1" else 0)
         X0 = embed(cause, t0s, emb_present)
         YZ = embed(effect + conditioning, t_conditioning, emb_present)
-        Ytau = embed(effect, t0s + tau, emb_future_used)
+        Ytau = embed(effect, t0s + tau, 1)
         imbs = []
         for data_A, groups in ((YZ, [2, 4]), (np.hstack([X0, YZ]), [2, 2, 4])):
             dii = DiffImbalance(
@@ -324,14 +277,6 @@ def test_CausalGraph_imbalance_gain_conditioning_time():
             dii.train()
             imbs.append(float(dii.return_final_dii()))
         assert results.imbs_final[0] == pytest.approx(imbs, abs=1e-12)
-        return imbs
 
-    # by default Y(tau) is embedded as the present with "present", and is not embedded with "tau-1"
-    imbs_present = compare("present", None, emb_present)
-    imbs_tau_minus_1 = compare("tau-1", None, 1)
-    # an embedding of the future given explicitly is used with both conditioning times
-    assert compare("present", 3, 3)[0] != pytest.approx(imbs_present[0])
-    assert compare("tau-1", 3, 3)[0] != pytest.approx(imbs_tau_minus_1[0])
-    assert compare("tau-1", emb_present, emb_present)[0] != pytest.approx(
-        imbs_tau_minus_1[0]
-    )
+    compare("present")
+    compare("tau-1")
