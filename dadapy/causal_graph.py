@@ -103,6 +103,25 @@ def _warn_if_negative(weights):
         )
 
 
+def _warn_if_leakage(time_lags, last_times_A, shifts_B):
+    """Warn about the time lags tau for which space B has frames at times <= the last time of space A.
+
+    Args:
+        time_lags (list(int), np.ndarray(int)): time lags tau.
+        last_times_A (int, np.ndarray(int)): last time of the frames of space A, for each time lag.
+        shifts_B (np.ndarray(int)): time shifts of the frames of space B with respect to tau.
+    """
+    time_lags = np.asarray(time_lags)
+    leaking = time_lags[time_lags + np.min(shifts_B) <= last_times_A]
+    if leaking.size > 0:
+        warnings.warn(
+            f"Time lags {leaking.tolist()}: the future space B has frames at times earlier than or equal to "
+            + "frames of space A (leakage between future and present). The first frame of space B, at time "
+            + "tau - (embedding_dim_future - 1) * embedding_time, should follow the last frame of space A.",
+            stacklevel=3,
+        )
+
+
 # OUTPUTS OF THE METHODS: named tuples, whose fields are accessed by name or by unpacking, as tuples
 # ----------------------------------------------------------------------------------------------
 
@@ -518,6 +537,7 @@ class CausalGraph:
             -embedding_time * np.arange(embedding_dim_present),
         )
         shifts_future = -embedding_time * np.arange(embedding_dim_future)
+        _warn_if_leakage(time_lags, 0, shifts_future)  # last time of space A: t=0
 
         if isinstance(target_variables, str) and target_variables == "all":
             target_variables = np.arange(self.num_variables)
@@ -628,7 +648,7 @@ class CausalGraph:
         conditioning_time="present",
         num_samples=None,
         embedding_dim_present=1,
-        embedding_dim_future=None,
+        embedding_dim_future=1,
         embedding_time=1,
         cause_params_groups=None,
         effect_params_groups=None,
@@ -660,23 +680,15 @@ class CausalGraph:
         optimized only if Y(0) has more than one weight, as a single weight does not change the DII. X(0) and Y(0)
         contain each variable at times t=0, -embedding_time, ..., and Y(tau) at times t=tau, tau-embedding_time, ...
         (time-delay embeddings); the samples are the same for all the time lags. Since the weights are optimized and
-        scored on the same samples, a cause carrying no information yields a small positive gain, which can be
+        scored on the same samples, a cause carrying no information can yield a small positive gain, which can be
         estimated by shuffling the cause among the samples (argument 'shuffle_cause_seed'); the gain can also be
         slightly negative.
 
         With conditioning variables Z, the conditioning set (Y, Z) replaces Y(0) in both spaces:
             gain = (DII((Y, Z) -> Y(tau)) - DII((X(0), Y, Z) -> Y(tau))) / DII((Y, Z) -> Y(tau)),
-        with Y and Z taken at the times set by 'conditioning_time'. With conditioning_time="tau-1" and Z containing all
-        the other drivers of Y, for first-order Markov dynamics the conditioning set carries all the information on
-        Y(tau) except the one of a direct link X->Y, so that indirect links X->Z->Y yield no gain (as in the
-        refinement step of the method 'find_direct_links_communities'). This is guaranteed if Y(tau) is not embedded
-        (embedding_dim_future=1, the default in this case). The indirect links to another time-delay component of
-        Y(tau) are blocked only if the conditioning set contains the time one step before it, which requires
-        embedding_dim_future <= embedding_dim_present: with a longer embedding of the future, indirect links can
-        yield a gain. For embedding_time=1 the components Y(tau-1), ... of an embedded Y(tau) also belong to the
-        conditioning set. With conditioning_time="present", the paths X(0)->Z(t)->Y(tau) with 0<t<tau are not
-        blocked, so indirect links can yield a gain for tau>1; the two choices coincide for tau=1 (with the same
-        embedding_dim_future).
+        with Y and Z taken at the times set by 'conditioning_time'. With conditioning_time="present", Y=Y(0) and Z=Z(0);
+        with conditioning_time="tau-1", Y=Y(tau-1) and Z=Z(tau-1). Option conditioning_time="tau-1" is meant to test
+        for a direct link X->Y given Z, as in the refinement step of the method 'find_direct_links_communities'.
 
         Args:
             cause_variables (list(int), np.ndarray(int)): indices of the variables of the putative cause X.
@@ -684,8 +696,7 @@ class CausalGraph:
             conditioning_variables (list(int), np.ndarray(int)): indices of the conditioning variables Z. The cause,
                 effect and conditioning variables must be disjoint. Default is None (no conditioning variables).
             conditioning_time (str): times of the conditioning set (Y, Z): "present" for t=0, -embedding_time, ...,
-                as X(0); "tau-1" for t=tau-1, tau-1-embedding_time, ... Default is "present", which gives the
-                Imbalance Gain defined above when conditioning_variables is None.
+                as X(0); "tau-1" for t=tau-1, tau-1-embedding_time, ... Default is "present".
             cause_params_groups (list(int)): number of consecutive columns of X(0) sharing each weight, with the
                 columns ordered by variable and then by time-delay component; for example,
                 [embedding_dim_present] * len(cause_variables) optimizes one weight per variable. Default is None, for
@@ -706,9 +717,7 @@ class CausalGraph:
                 groups; a weight initialized to 0 is never updated. Default is None, for which the weights are all
                 equal.
             embedding_dim_future (int): dimension of the time-delay embedding vectors of each variable in the future
-                space Y(tau). Default is None, for which it is set to embedding_dim_present, or to 1 with
-                conditioning_time="tau-1". The baseline depends on it, so Imbalance Gains computed with different
-                values are not directly comparable.
+                space Y(tau). Default is 1.
             time_lags, num_samples, embedding_dim_present, embedding_time, discard_close_ind: see the method
                 'optimize_present_to_future'.
             num_epochs, batches_per_epoch, track_full_loss, num_epochs_average: see the method
@@ -745,11 +754,6 @@ class CausalGraph:
             )
         if conditioning_time not in ("present", "tau-1"):
             raise ValueError('conditioning_time must be "present" or "tau-1".')
-        if embedding_dim_future is None:
-            # Y(tau) alone if the conditioning set is at tau-1, otherwise embedded as the present
-            embedding_dim_future = (
-                1 if conditioning_time == "tau-1" else embedding_dim_present
-            )
         if time_lag_max is None:
             time_lag_max = max(time_lags)
         assert time_lag_max >= max(time_lags), "time_lag_max < max(time_lags)."
@@ -766,6 +770,13 @@ class CausalGraph:
         # of Y(tau) with respect to tau: t=tau, tau-embedding_time, ...
         shifts_present = -embedding_time * np.arange(embedding_dim_present)
         shifts_future = -embedding_time * np.arange(embedding_dim_future)
+        # last time of space A: t=0, or t=tau-1 with the conditioning set at tau-1 (t=0 of X(0), if tau=0)
+        last_times_A = np.maximum(np.asarray(time_lags) - 1, 0)
+        _warn_if_leakage(
+            time_lags,
+            last_times_A if conditioning_time == "tau-1" else 0,
+            shifts_future,
+        )
         # weight groups of X, Y and Z (by default, a single weight for each of them), for the baseline (Y, Z) and for
         # the joint space (X, Y, Z)
         groups = [
@@ -1229,6 +1240,10 @@ class CausalGraph:
         )
         # time shifts of space B with respect to tau: t=tau, tau-embedding_time, ... (time-delay embeddings)
         shifts_future = -embedding_time * np.arange(embedding_dim_future)
+        # last time of space A: t=tau-1 of the effect and mediators (t=0 of the cause, if tau=0)
+        _warn_if_leakage(
+            time_lags, np.maximum(np.asarray(time_lags) - 1, 0), shifts_future
+        )
 
         # initialize output variables
         imbs_training = {}
