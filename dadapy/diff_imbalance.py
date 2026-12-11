@@ -975,7 +975,8 @@ class DiffImbalance:
         )
         self.params_training = params_training
         self.imbs_training = imbs_training
-        self.imb_final = None  # not left over from a previous training: see 'return_final_dii'
+        # not left over from a previous training (see 'return_final_dii')
+        self.imb_final = None
 
         return np.array(params_training), np.array(imbs_training)
 
