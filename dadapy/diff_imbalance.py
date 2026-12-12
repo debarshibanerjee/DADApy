@@ -23,6 +23,7 @@ or with the environment variable JAX_PLATFORMS=cpu.
 """
 
 import warnings
+import weakref
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -498,6 +499,11 @@ class DiffImbalance:
             self.lambda_method = self._compute_adapt_lambda
 
     def _create_functions(self):
+        # the functions defined below only hold a weak reference to the object. With a normal reference the
+        # object and its jitted functions would refer to each other, and the object (with its rank matrix of
+        # space B) would not be released as soon as it is no longer used, but only by the garbage collector
+        self = weakref.proxy(self)
+
         def _compute_rank_matrix(batch_rows, batch_columns, periods):
             """Compute the matrix of ranks for the target space B.
 
@@ -1026,26 +1032,43 @@ class DiffImbalance:
             / jnp.linalg.norm(params_init)
         )
 
-    def _return_greedy_copy(self, params_init, num_epochs, seed):
-        """Return a copy of the DiffImbalance object, used to train a subset of features in the greedy searches.
-
-        The copy has the same data and settings of the current object, except for the initial weights, the
-        number of training epochs and the seed. The L1 regularization is switched off (l1_strength=0).
+    def _return_subset_weights_full(self, weights, mask):
+        """Return the weights of a subset of features as an array over all the features of space A.
 
         Args:
-            params_init (jnp.array(float)): array of shape (n_features_A,) containing the initial weights, set
-                to zero for the features which are not in the subset.
+            weights (jnp.array(float)): array of shape (n_features_subset,) with the weights of the subset.
+            mask (jnp.array(bool)): array of shape (n_features_A,), True for the features in the subset.
+
+        Returns:
+            weights_full (jnp.array(float)): array of shape (n_features_A,) with the weights of the subset
+                at the positions of its features, and zeros elsewhere.
+        """
+        return jnp.zeros(self.nfeatures_A).at[jnp.where(mask)[0]].set(weights)
+
+    def _return_greedy_copy(self, mask, num_epochs, seed):
+        """Return a copy of the DiffImbalance object, used to train a subset of features in the greedy searches.
+
+        The copy has the same settings of the current object, except for the number of training epochs and the
+        seed, and its space A only contains the features of the subset, so that its weights are ordered as the
+        features of the subset (see '_return_subset_weights_full'). The features left out would keep a zero
+        weight during the training, but would still enter the computation of the distances. The initial weights
+        are the ones of the subset, rescaled (see '_return_subset_params_init'). The L1 regularization is
+        switched off (l1_strength=0).
+
+        Args:
+            mask (jnp.array(bool)): array of shape (n_features_A,), True for the features in the subset.
             num_epochs (int): number of training epochs.
             seed (int): seed of the JAX random generator.
 
         Returns:
-            dii_copy (DiffImbalance): copy of the DiffImbalance object.
+            dii_copy (DiffImbalance): copy of the DiffImbalance object, restricted to the features of the subset.
         """
+        subset = np.where(mask)[0]
         return DiffImbalance(
-            data_A=self.data_A,
+            data_A=self.data_A[:, subset],
             data_B=self.data_B if self.distances_B is None else None,
             distances_B=self.distances_B,
-            periods_A=self.periods_A,
+            periods_A=None if self.periods_A is None else self.periods_A[subset],
             periods_B=self.periods_B,
             seed=seed,
             num_epochs=num_epochs,
@@ -1056,7 +1079,7 @@ class DiffImbalance:
             point_adapt_lambda=self.point_adapt_lambda,
             k=self.k,
             lambda_factor=self.lambda_factor,
-            params_init=params_init,
+            params_init=self._return_subset_params_init(mask)[subset],
             optimizer_name=self.optimizer_name,
             learning_rate=self.learning_rate,
             learning_rate_decay=self.learning_rate_decay,
@@ -1124,20 +1147,19 @@ class DiffImbalance:
             mask = jnp.zeros(n_features, dtype=bool)
             mask = mask.at[feature].set(True)
 
-            # Initialize weights for training (only this feature is active)
-            # Use the corresponding value from self.params_init for this feature, rescaled
-            params_init = self._return_subset_params_init(mask)
+            # Create a copy of the current object, restricted to this feature
+            dii_copy = self._return_greedy_copy(mask=mask, num_epochs=0, seed=seed)
 
-            # Create a copy of the current object for training
-            dii_copy = self._return_greedy_copy(  # no weights to be optimized here!
-                params_init=params_init, num_epochs=0, seed=seed
-            )
-
-            # Set initial parameters and train
-            try:
-                _, _ = dii_copy.train()
-            except AssertionError as e:
-                print(f"Training failed for feature [{feature}]: {str(e)}")
+            # No weights to be optimized here: the DII is computed directly on the full dataset, with the
+            # initial weight. The training steps of 'train' are skipped, as they fail when at least k other
+            # points of a mini-batch share the same value of the feature, even if the DII is well defined
+            dii_copy.params_final = dii_copy.params_init
+            dii_copy.return_final_dii()
+            if not np.isfinite(dii_copy.imb_final):
+                print(
+                    f"The DII of feature [{feature}] is not finite. This might be due to degeneracies "
+                    + "in the dataset, resulting in lambda = 0, or to a zero initial weight."
+                )
                 print(f"Skipping feature [{feature}] and continuing...")
                 single_feature_diis.append(
                     float("inf")
@@ -1145,11 +1167,8 @@ class DiffImbalance:
                 single_feature_diis_training.append(None)
                 continue
 
-            # Save DII over training epochs
-            single_feature_diis_training.append(dii_copy.imbs_training)
-
-            # Compute DII on the full dataset
-            dii_copy.return_final_dii()
+            # No training epochs: the DII on the full dataset is saved in their place
+            single_feature_diis_training.append(jnp.array([dii_copy.imb_final]))
             single_feature_diis.append(float(dii_copy.imb_final))
 
             print(f"Feature set = [{feature}], DII = {dii_copy.imb_final}\n")
@@ -1224,12 +1243,10 @@ class DiffImbalance:
                         mask = jnp.zeros(n_features, dtype=bool)
                         mask = mask.at[jnp.array(candidate_set)].set(True)
 
-                        # Initialize weights for training: inherit from parent class (rescaled)
-                        params_init = self._return_subset_params_init(mask)
-
-                        # Create a copy of the current object for training
+                        # Create a copy of the current object for training, with the initial weights
+                        # inherited from the parent class (rescaled)
                         dii_copy = self._return_greedy_copy(
-                            params_init=params_init,
+                            mask=mask,
                             num_epochs=self.num_epochs,
                             seed=seed,
                         )
@@ -1288,21 +1305,22 @@ class DiffImbalance:
             # (not saved before to avoid memory problems for large data sets)
             mask = jnp.zeros(n_features, dtype=bool)
             mask = mask.at[jnp.array(candidate_features[best_idx])].set(True)
-            params_init = self._return_subset_params_init(mask)
 
             dii_copy = self._return_greedy_copy(
-                params_init=params_init, num_epochs=self.num_epochs, seed=seed
+                mask=mask, num_epochs=self.num_epochs, seed=seed
             )
 
             # Set initial parameters and train
             try:
                 _, _ = dii_copy.train()
-                # Print and store optimal weights
-                print(
-                    f"\nOptimal weights for feature set {candidate_features[best_idx]}: {dii_copy.params_final}\n"
-                )
                 # Save optimal weights
-                best_weights = np.array(dii_copy.params_final)
+                best_weights = np.array(
+                    self._return_subset_weights_full(dii_copy.params_final, mask)
+                )
+                # Print optimal weights
+                print(
+                    f"\nOptimal weights for feature set {candidate_features[best_idx]}: {best_weights}\n"
+                )
                 best_dii_training_now = dii_copy.imbs_training
             except AssertionError as e:
                 print(
@@ -1382,7 +1400,7 @@ class DiffImbalance:
 
         # -------------------- First train and evaluate all features together --------------------
         dii_copy = self._return_greedy_copy(
-            params_init=self.params_init, num_epochs=self.num_epochs, seed=seed
+            mask=jnp.ones(n_features, dtype=bool), num_epochs=self.num_epochs, seed=seed
         )
         dii_copy.train()
         dii_copy.return_final_dii()
@@ -1435,19 +1453,22 @@ class DiffImbalance:
                     mask = jnp.zeros(n_features, dtype=bool)
                     mask = mask.at[jnp.array(candidate_set)].set(True)
 
-                    # Initialize weights for training: inherit from parent class (rescaled)
-                    params_init = self._return_subset_params_init(mask)
-
-                    # Create a copy of the current object for training
+                    # Create a copy of the current object for training, with the initial weights
+                    # inherited from the parent class (rescaled)
                     dii_copy = self._return_greedy_copy(
-                        params_init=params_init, num_epochs=num_epochs_now, seed=seed
+                        mask=mask, num_epochs=num_epochs_now, seed=seed
                     )
 
                     # Set initial parameters and train
                     try:
-                        _, _ = dii_copy.train()
-                        # Store the trained weights
-                        trained_weights = dii_copy.params_final
+                        if num_epochs_now == 0:
+                            # No weights to be optimized: the training steps of 'train' are skipped, as
+                            # in the forward search
+                            trained_weights = dii_copy.params_init
+                        else:
+                            _, _ = dii_copy.train()
+                            # Store the trained weights
+                            trained_weights = dii_copy.params_final
                     except AssertionError as e:
                         print(
                             f"Training failed for feature set {candidate_set}: {str(e)}"
@@ -1461,6 +1482,16 @@ class DiffImbalance:
                     # Use return_final_dii to compute DII on the full dataset
                     dii_copy.params_final = trained_weights
                     dii_copy.return_final_dii()
+                    if not np.isfinite(dii_copy.imb_final):
+                        print(
+                            f"The DII of feature set {candidate_set} is not finite. This might be due to "
+                            + "degeneracies in the dataset, resulting in lambda = 0, or to a zero initial weight."
+                        )
+                        print(f"Skipping feature set {candidate_set} and continuing...")
+                        candidate_diis.append(
+                            float("inf")
+                        )  # Use infinity as a large penalty
+                        continue
                     candidate_diis.append(dii_copy.imb_final)
 
                     print(
@@ -1499,17 +1530,26 @@ class DiffImbalance:
             # (not saved before to avoid memory problems for large data sets)
             mask = jnp.zeros(n_features, dtype=bool)
             mask = mask.at[jnp.array(best_feature_set)].set(True)
-            params_init = self._return_subset_params_init(mask)
             dii_copy = self._return_greedy_copy(
-                params_init=params_init, num_epochs=num_epochs_now, seed=seed
+                mask=mask, num_epochs=num_epochs_now, seed=seed
             )
 
             # Set initial parameters and train
             try:
-                _, _ = dii_copy.train()
-                # Save optimal weights
-                best_weights = dii_copy.params_final
-                dii_training_now = dii_copy.imbs_training
+                if num_epochs_now == 0:
+                    # No weights to be optimized and no training epochs: the initial weights and the
+                    # DII on the full dataset are saved
+                    best_weights = self._return_subset_weights_full(
+                        dii_copy.params_init, mask
+                    )
+                    dii_training_now = jnp.array([candidate_diis[best_idx]])
+                else:
+                    _, _ = dii_copy.train()
+                    # Save optimal weights
+                    best_weights = self._return_subset_weights_full(
+                        dii_copy.params_final, mask
+                    )
+                    dii_training_now = dii_copy.imbs_training
             except AssertionError as e:
                 print(
                     f"Training failed for best feature set {best_feature_set}: {str(e)}"
